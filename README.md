@@ -7,7 +7,7 @@
 
 ![Linux](https://img.shields.io/badge/Linux-supported-brightgreen) ![macOS](https://img.shields.io/badge/macOS-supported-brightgreen) ![Windows](https://img.shields.io/badge/Windows-supported-brightgreen)
 
-Header-only pure C library for fast closed syncmer extraction from DNA sequences. Uses ntHash rolling hashes with two algorithms: **twostack** (AVX2 SIMD batch processing) and **rescan** (portable scalar iterator).
+Header-only pure C library for fast closed syncmer extraction from DNA sequences. Uses ntHash rolling hashes with two algorithms: **twostack** (for AVX2 SIMD) and **rescan** (scalar).
 
 ### Quick Start
 
@@ -60,27 +60,23 @@ gcc -std=c11 -o example -march=native example.c
 
 | Function | Output | Speed | Notes |
 |----------|--------|-------|-------|
-| `csyncmer_twostack_simd_32_count` | Count | ~1390-1460 MB/s | AVX2, fastest |
-| `csyncmer_twostack_simd_32_positions` | Positions | ~780-910 MB/s | AVX2 |
-| `csyncmer_iterator_*_64` | Positions | ~380-430 MB/s | Scalar, portable, exact |
+| `csyncmer_twostack_simd_32_count` | Count | ~1390 MB/s | AVX2, fastest |
+| `csyncmer_twostack_simd_32_positions` | Positions | ~780 MB/s | AVX2 |
+| `csyncmer_iterator_*_64` | Positions | ~380 MB/s | Scalar, portable, exact |
 
 **Canonical (strand-independent):**
 
 | Function | Output | Speed | Notes |
 |----------|--------|-------|-------|
 | `csyncmer_twostack_simd_32_canonical_count` | Count | ~1290 MB/s | AVX2 |
-| `csyncmer_twostack_simd_32_canonical_positions` | Positions + strands | ~450-480 MB/s | AVX2 |
-| `csyncmer_iterator_*_canonical_64` | Positions + strands | ~285-330 MB/s | Scalar, portable, exact |
+| `csyncmer_twostack_simd_32_canonical_positions` | Positions + strands | ~450 MB/s | AVX2 |
+| `csyncmer_iterator_*_canonical_64` | Positions + strands | ~285 MB/s | Scalar, portable, exact |
 
-Parameters must satisfy `2 <= s < k` and `length >= k`; every entry point returns 0 (or `NULL`,
-for the iterator constructors) otherwise. `s == 1` is rejected because a 1-base s-mer
+Parameters must satisfy `2 <= s < k` and `length >= k`; `s == 1` is rejected because a 1-base s-mer
 degenerates the rolling-hash delay ring.
 
-**Input alphabet — important.** The routines above assume the sequence contains **only**
-`A/C/G/T` (either case). Any other byte, notably `N`, is mapped to `A`, so a run of `N`s is
-silently hashed as poly-A and produces spurious syncmers. Reference assemblies routinely
-contain megabases of `N`, so use the segment-aware wrappers unless you have already
-guaranteed the input is unambiguous:
+**Alphabet caveat:** The functions above are optimized for efficiency and assume the sequence contains **only**
+`A/C/G/T/a/c/g/t`. N's are mapped to `A`. For general sequences containing N's, use:
 
 | Function | Output |
 |----------|--------|

@@ -47,14 +47,14 @@ gcc -std=c11 -o example -march=native example.c
 
 ### API
 
-| Function | Output | Speed | Notes |
-|----------|--------|-------|-------|
-| `csyncmer_simd_positions` | Positions + strands | ~1600 MB/s | AVX2 |
-| `csyncmer_simd_count` | Count | ~2800 MB/s | AVX2 |
-| `csyncmer_exact_positions`, `csyncmer_exact_count` | Same | ~300 MB/s | Scalar, portable, exact |
-| `csyncmer_iterator_*` | Positions + strands | ~285 MB/s | Scalar, portable, exact, no N's |
+| Function | MB/s | Notes |
+|----------|-----:|-------|
+| `csyncmer_simd_positions` | 1600 | AVX2 |
+| `csyncmer_simd_count` | 2800 | AVX2 |
+| `csyncmer_exact_*` | 300 | Scalar, exact |
+| `csyncmer_iterator_*` | 285 | Scalar, exact, no N's |
 
-These are canonical (strand-independent). If all your sequences are on the same strand, add `_singlestrand` to the name: about 1.3x faster, and no strands in the output.
+The `positions` functions and the iterator also give the strand of each syncmer. All are canonical (strand-independent). If all your sequences are on the same strand, add `_singlestrand` to the name: about 1.3x faster, and no strands in the output.
 
 Parameters must satisfy `2 <= s < k` and `length >= k`; `s == 1` is rejected because a 1-base s-mer
 degenerates the rolling-hash delay ring.
@@ -63,10 +63,10 @@ degenerates the rolling-hash delay ring.
 
 If you are sure the sequence contains **only** `A/C/G/T/a/c/g/t`, the `_unsafe` versions skip that check. Anything else in the input gives wrong syncmers, and the same goes for the iterators.
 
-| Function | Speed |
-|----------|-------|
-| `csyncmer_simd_positions_unsafe` | ~1900 MB/s |
-| `csyncmer_simd_count_unsafe` | ~3100 MB/s |
+| Function | MB/s |
+|----------|-----:|
+| `csyncmer_simd_positions_unsafe` | 1900 |
+| `csyncmer_simd_count_unsafe` | 3100 |
 
 **Accuracy caveat:** the `simd` functions compare 16-bit hashes, so a few syncmers differ from the
 `exact` functions: about 0.02% at k=31/s=15, 1.5% at k=1052/s=31. Don't mix the two in

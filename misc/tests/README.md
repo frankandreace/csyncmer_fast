@@ -39,7 +39,7 @@ With a FASTA file, additionally validates that all implementations agree on sync
 - **ntHash64** (5 implementations): naive, iterator, rescan-count, SIMD MW
 - **Canonical** (3 implementations): ntHash64 iterator, ntHash64 deque, ntHash32 TWOSTACK SIMD (count + positions)
 
-Different hash sizes produce different syncmer counts (due to tie-breaking). The test verifies agreement within each hash family, and allows ~0.00004% tolerance for the 16-bit TWOSTACK approximation.
+Different hash sizes produce different syncmer counts (due to tie-breaking). The test verifies agreement within each hash family, and allows a ~0.00004% difference in total count for the 16-bit TWOSTACK approximation.
 
 ## Benchmarks (`benchmark`)
 

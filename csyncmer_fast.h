@@ -320,7 +320,7 @@ static inline size_t FUNC_NAME(                                                \
 
 /* Generate forward and canonical RESCAN internal functions.
    These are internal: used as fallback by twostack SIMD for small inputs
-   (num_kmers < 64) or large windows (window_size > 64).
+   (num_kmers < 64).
    Public API: csyncmer_twostack_simd_32_* or csyncmer_iterator_*_64. */
 CSYNCMER_DEFINE_RESCAN_32(csyncmer_rescan_32_, 0)
 CSYNCMER_DEFINE_RESCAN_32(csyncmer_canonical_rescan_32_, 1)
@@ -1092,8 +1092,9 @@ static inline void csyncmer_pack_seq_2bit(
 //
 // The sequence is cut into tiles, and each tile into 16 chunks that advance in
 // lockstep, one chunk per 16-bit lane. Only the upper 16 bits of each 32-bit
-// ntHash are compared (so results differ from a full 32-bit comparison in the
-// ~0.00004% of windows where that ties), and ties go to the leftmost s-mer.
+// ntHash are compared, and ties go to the leftmost s-mer. Results differ from a
+// full 32-bit comparison where that ties: about 0.02% of canonical syncmers at
+// K=31 S=15, 1.5% at K=1052 S=31.
 // That makes a k-mer a closed syncmer iff, within its window,
 //     first <= all the others    or    last < all the others
 // which needs no positions, only the sliding minimum of the hashes.

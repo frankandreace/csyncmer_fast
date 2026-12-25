@@ -23,13 +23,14 @@ make clean && make
 
 ### TWOSTACK (Fastest)
 - Two-stack sliding minimum with O(1) amortized operations
-- Splits sequence into 8 chunks processed in parallel with AVX2
-- Packs hash (upper 16 bits) + position (lower 16 bits) for SIMD comparison
-- Falls back to RESCAN for small inputs (num_kmers < 64) or window_size > 64.
-  Note: the fallback uses full 32-bit hash resolution, unlike the SIMD path's
-  16-bit packing — inconsequential for small inputs, theoretically matters for
-  large windows on long sequences.
-- Canonical variant computes both forward and RC hashes in parallel
+- Splits the sequence into L2-sized tiles, and each tile into 16 chunks, one per
+  16-bit AVX2 lane. ntHash still runs in 32-bit lanes (two vectors per step).
+- Compares only the upper 16 bits of each hash; ties go to the leftmost s-mer.
+- **No positions are tracked.** A k-mer is a closed syncmer iff, in its window,
+  `first <= all others` or `last < all others`. That needs only the minimum value.
+- Hits are pushed into bitmaps (`_mm256_avg_epu16` shifts in one bit) and decoded
+  to positions per tile. The strand is that of the end s-mer that is the minimum.
+- Falls back to RESCAN (full 32-bit comparison) only for num_kmers < 64.
 
 ### RESCAN (Scalar Iterator)
 - O(1) amortized: only rescans window when minimum falls out (~6% of iterations)
@@ -64,19 +65,20 @@ CSYNCMER_SIMD_RC32[8]      // RC[A,C,T,G] = F[T,G,A,C] repeated 2x
 CSYNCMER_SIMD_RC32_ROTR7[8] // Pre-computed rotr7(RC[base])
 ```
 
-### Chunk Validity Fix
-
-When `chunk_ends[i] < chunk_starts[i]` (boundary chunks), compute `last_lane_limit` as minimum across all valid lanes to avoid counting invalid k-mers.
-
 ## Performance Notes
 
-- 16-bit hash approximation causes ~0.00004% error rate
-- Canonical SIMD is 4-5x faster than scalar canonical iterator
-- Non-canonical positions use batch+transpose with `CSYNCMER_UNIQSHUF` LUT
-  (SIMD shuffle compaction via `csyncmer_append_filtered`)
-- Canonical positions use per-iteration scatter (batch+transpose provides no
-  benefit because the RC hash computation dominates, not position collection)
-- Count-only variants are ~2x faster than position-collecting variants
+- 16-bit truncation: syncmers added or missed vs `csyncmer_rescan_32_*` grow with the
+  window. chr19 canonical: ~0.02% at K=31/S=15, ~1.5% at K=1052/S=31. Net counts nearly
+  cancel (~0.00004%), so never use a count difference as the error rate.
+- Leftmost tie-breaking is not strand-symmetric: forward vs reverse complement differ
+  by 0.4% at K=31/S=15, 3% at K=1023/S=31, 27% at K=1023/S=32 (ntHash with rotation 7
+  cancels on short repeats at S=32). Calling a syncmer when either end ties for the
+  minimum fixes this (tested in a scalar model only; changes output).
+- RESCAN and the 64-bit iterator drop syncmers when all hashes are all-ones
+  (poly-A at S=32, resp. S=64).
+- The single-sequence API needs K-1 warm-up steps in each of 16 chunks, so multi-8
+  (`misc/fastq`) wins on reads when K is large: 2.6x at K=1023, 1.3x at K=285 on HiFi.
+  Single wins at K<=63 and on chromosomes.
 - Different hash sizes (32/64-bit) produce different syncmer counts due to tie-breaking
 - **Legacy 64-bit code uses 32-bit comparison**: `misc/code/syncmer_nthash64.hpp`
   functions (`csyncmer_nthash64_rescan_count` at line ~305, `csyncmer_nthash64_simd_multiwindow`
@@ -85,86 +87,43 @@ When `chunk_ends[i] < chunk_starts[i]` (boundary chunks), compute `last_lane_lim
   The test suite prints `[NOTE] 64-bit legacy implementations use 32-bit comparison internally`.
   These are reference/legacy implementations only — the public API in csyncmer_fast.h is correct
 
-## Benchmark Speeds (chr19, 59 MB, best-of-5)
+## Benchmark Speeds (Dec 2026, Intel Core Ultra 5 135H, idle, MB/s)
 
-| Variant | K=21 S=11 | K=31 S=15 |
+| chr19, K=31 S=15 | csyncmer_fast | simd-minimizers v2.3 |
 |---|---|---|
-| Non-canonical count | ~1400 MB/s | ~1400 MB/s |
-| Non-canonical positions | ~910 MB/s | ~790 MB/s |
-| Canonical count | ~1260 MB/s | ~1260 MB/s |
-| Canonical positions | ~460 MB/s | ~500 MB/s |
+| Non-canonical count | ~4000 | |
+| Non-canonical positions | ~2400 | 712 |
+| Canonical count | ~3100 | |
+| Canonical positions | ~1900 | 550 |
 
-### vs simd-minimizers Rust (same chr19 data)
-
-| Variant | csyncmer_fast | simd-minimizers Rust |
-|---|---|---|
-| Non-canonical K=21/S=11 | 913 MB/s | 637 MB/s (**+43%**) |
-| Non-canonical K=31/S=15 | 791 MB/s | 711 MB/s (**+11%**) |
-| Canonical K=21/S=11 | 461 MB/s | 534 MB/s (-14%) |
-| Canonical K=31/S=15 | 497 MB/s | 560 MB/s (-11%) |
-
-Non-canonical counts match exactly between the two projects. Canonical counts
-differ slightly because of different canonical hash semantics (see below).
-
-### Why Canonical Positions Are Slower Than simd-minimizers
-
-The ~13% gap is **fundamental to the `min(fw, rc)` canonical hash approach**,
-not a code quality issue. csyncmer_fast uses `min(forward_hash, rc_hash)` which
-requires strand tracking (cmpgt + movemask + bitwise ops propagated through the
-TWOSTACK prefix/suffix min — ~14 extra SIMD ops/iteration). simd-minimizers uses
-`forward_hash XOR rc_hash` (strand-symmetric), eliminating all strand tracking.
-
-Investigated optimizations (all reverted as not worth the trade-offs):
-- **Embed strand in packed value bit 16**: Eliminates explicit strand tracking but
-  reduces hash precision to 15 bits, causing count≠positions disagreement (~0.02%)
-  and canonical count regression (~6%). Canonical positions improved only ~3-5%.
-- **Batch+transpose for canonical positions**: Same approach as non-canonical.
-  Marginal improvement because the bottleneck is the RC hash computation in the
-  main loop, not the position collection method.
-
-The per-iteration cycle breakdown explains the bound:
-- Non-canonical count: ~26 cycles/iter → ~1400 MB/s
-- Canonical count: ~31 cycles/iter (+5 for RC hash) → ~1260 MB/s
-- Non-canonical positions: ~42 cycles/iter (+16 for batch+transpose) → ~910 MB/s
-- Canonical positions: ~77 cycles/iter (+31 for RC hash + strand tracking + scatter) → ~460 MB/s
+HiFi, K=1023 S=31 (`bench_syncmer_fastq -k 31 -w 993`): `-twopass-nostrand` 2150,
+`-twopass` ~1330, default ~1120, `-single` 800. Only the `-twopass-nostrand` window
+pass uses the positionless test; the other two multi-read modes still track positions.
 
 ### Benchmarking Pitfall: Dead Code Elimination
 
 When the return value of `csyncmer_twostack_simd_32_count` is discarded, GCC `-O3` creates a stripped `.isra` clone that eliminates the entire TWOSTACK algorithm (0 AVX2 instructions vs 153 in the real function). This produces bogus speeds of 1200-1500 MB/s. Always use `volatile` or otherwise consume the result when benchmarking.
 
-## Canonical Hash: min(fw,rc) vs XOR (simd-minimizers)
-
-csyncmer_fast and simd-minimizers use fundamentally different canonical hash strategies:
+## Canonical Hash: min(fw,rc) vs sum (simd-minimizers)
 
 | | csyncmer_fast | simd-minimizers |
 |---|---|---|
-| **Canonical hash** | `min(fw_hash, rc_hash)` | `fw_hash XOR rc_hash` |
-| **Strand tracking** | Required (cmpgt + movemask + bitwise propagation through TWOSTACK) | Not needed (XOR is symmetric) |
-| **Sliding min** | Single minimum (leftmost) | Both leftmost AND rightmost simultaneously |
-| **Strand selection** | Implicit in min() | TG-count majority vote + blend |
-| **Position collection** | Non-canonical: batch+transpose; Canonical: per-iteration scatter | Batch+transpose for both |
+| **Canonical hash** | `min(fw_hash, rc_hash)` | `fw_hash + rc_hash` (their docs say XOR; the code adds) |
+| **Hash bits compared** | 16 in SIMD, 32 in RESCAN | 16 everywhere |
+| **Ties** | Leftmost | Leftmost or rightmost, by TG majority (needs odd K) |
+| **Strand-symmetric positions** | No, see Performance Notes | Yes |
+| **Max gap of K-S between syncmers** | Guaranteed | Not guaranteed: (AG)n at K=31/S=16 gives none |
 
 These produce different canonical syncmer sets (e.g., 13,537,894 vs 13,505,495
-for K=21/S=11 on chr19). Neither is "wrong" — they define canonicality differently.
-
-**Why TG-count can't help csyncmer_fast**: simd-minimizers uses TG-count to
-cheaply select a preferred strand (a boolean), then picks left or right minimum
-accordingly. This works because XOR hash is strand-symmetric — you don't need to
-know the strand to compute the hash. csyncmer_fast needs `min(forward_hash,
-rc_hash)` as the actual hash value. Since ntHash is position-dependent, TG-count
-can't predict which hash is smaller — both hashes must be computed and compared.
+for K=21/S=11 on chr19). Neither is "wrong"; they define canonicality differently.
 
 ## Code Generation Architecture
 
-csyncmer_fast.h uses two parameterized macros to generate all function variants:
-
-- `CSYNCMER_DEFINE_RESCAN_32(FUNC_NAME, CANONICAL)` — generates scalar RESCAN.
-  Count vs positions handled via runtime `if(out_positions)` — compiler eliminates
-  dead branch when inlined with NULL.
-- `CSYNCMER_DEFINE_TWOSTACK_SIMD_32(FUNC_NAME, CANONICAL, COLLECT_POSITIONS)` —
-  generates SIMD TWOSTACK. `COLLECT_POSITIONS` must be compile-time because of
-  static `CSYNCMER_THREAD_LOCAL` lane buffers (use `##FUNC_NAME` token pasting
-  for unique TLS names per expansion).
+- `CSYNCMER_DEFINE_RESCAN_32(FUNC_NAME, CANONICAL)`: macro generating scalar RESCAN.
+  Count vs positions handled via runtime `if(out_positions)`; the compiler eliminates
+  the dead branch when inlined with NULL.
+- `csyncmer_twostack_simd_32_(..., CANONICAL, COLLECT)`: one always-inlined function,
+  always called with constant flags, so each public wrapper gets its own specialised copy.
 
 All public API functions are thin inline wrappers calling the macro-generated internals.
 
@@ -232,6 +191,8 @@ Analyzed `~/tools/simd-minimizers/src/canonical_minimizers_simd.cpp` (~1100 line
 6. **Clang being faster for them** is likely C++-specific (templates, STL inlining). Not transferable to our C code — GCC 15 beats Clang 20 by 8% on our workload (5.37s vs 5.80s, Clang emits 1.63x more instructions).
 
 ## Machine Clears Optimization (2026-03-04)
+
+*Applies to the split two-pass code before the Dec 2026 rewrite (`csyncmer_twostack_only_multi` no longer has this ring buffer or scatter loop). The per-line numbers further down are from that version too.*
 
 **Problem**: VTune uarch-exploration showed **24% of pipeline slots** lost to "Machine Clears: Other Nukes" in the twopass-nostrand pipeline. The twostack function alone wasted ~45% of its slots on clears.
 

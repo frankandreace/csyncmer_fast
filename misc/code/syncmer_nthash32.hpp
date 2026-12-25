@@ -888,7 +888,7 @@ static inline size_t csyncmer_nthash32_simd_multiwindow(
     // elements at start_idx+j, so we need start_idx + window_size - 1 + 7 < BUF_SIZE + 32.
     // With max start_idx=56 (8-aligned mod 64): window_size must be <= 32.
     if (num_kmers < 8 || window_size > 32) {
-        *num_syncmers = csyncmer_exact_count_singlestrand(sequence, length, K, S);
+        *num_syncmers = csyncmer_exact_count_singlestrand_unsafe(sequence, length, K, S);
         return *num_syncmers;
     }
 

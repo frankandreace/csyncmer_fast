@@ -333,8 +333,9 @@ CSYNCMER_DEFINE_RESCAN_32(csyncmer_canonical_rescan_16_, 1, 0xFFFF0000u)
 // ============================================================================
 // In the whole public API, plain names are canonical (strand-independent hash)
 // and *_singlestrand names hash the forward strand only.
+// *_unsafe names assume the sequence is only A/C/G/T; the others split at N's.
 
-static inline size_t csyncmer_exact_count_singlestrand(
+static inline size_t csyncmer_exact_count_singlestrand_unsafe(
     const char* sequence,
     size_t length,
     size_t K,
@@ -343,7 +344,7 @@ static inline size_t csyncmer_exact_count_singlestrand(
     return csyncmer_rescan_32_(sequence, length, K, S, NULL, NULL, 0);
 }
 
-static inline size_t csyncmer_exact_positions_singlestrand(
+static inline size_t csyncmer_exact_positions_singlestrand_unsafe(
     const char* sequence,
     size_t length,
     size_t K,
@@ -354,7 +355,7 @@ static inline size_t csyncmer_exact_positions_singlestrand(
     return csyncmer_rescan_32_(sequence, length, K, S, out_positions, NULL, max_positions);
 }
 
-static inline size_t csyncmer_exact_count(
+static inline size_t csyncmer_exact_count_unsafe(
     const char* sequence,
     size_t length,
     size_t K,
@@ -363,7 +364,7 @@ static inline size_t csyncmer_exact_count(
     return csyncmer_canonical_rescan_32_(sequence, length, K, S, NULL, NULL, 0);
 }
 
-static inline size_t csyncmer_exact_positions(
+static inline size_t csyncmer_exact_positions_unsafe(
     const char* sequence,
     size_t length,
     size_t K,
@@ -1385,7 +1386,7 @@ static inline __attribute__((always_inline)) size_t csyncmer_twostack_simd_32_(
 
 /* Public API */
 
-static inline size_t csyncmer_simd_count_singlestrand(
+static inline size_t csyncmer_simd_count_singlestrand_unsafe(
     const char* sequence,
     size_t length,
     size_t K,
@@ -1395,7 +1396,7 @@ static inline size_t csyncmer_simd_count_singlestrand(
                                              NULL, NULL, 0, 0, 0);
 }
 
-static inline size_t csyncmer_simd_positions_singlestrand(
+static inline size_t csyncmer_simd_positions_singlestrand_unsafe(
     const char* sequence,
     size_t length,
     size_t K,
@@ -1408,7 +1409,7 @@ static inline size_t csyncmer_simd_positions_singlestrand(
                                                  max_positions, 0, 1);
 }
 
-static inline size_t csyncmer_simd_count(
+static inline size_t csyncmer_simd_count_unsafe(
     const char* sequence,
     size_t length,
     size_t K,
@@ -1418,7 +1419,7 @@ static inline size_t csyncmer_simd_count(
                                                        NULL, NULL, 0, 1, 0);
 }
 
-static inline size_t csyncmer_simd_positions(
+static inline size_t csyncmer_simd_positions_unsafe(
     const char* sequence,
     size_t length,
     size_t K,
@@ -1452,66 +1453,58 @@ static inline size_t csyncmer_simd_positions(
 // ============================================================================
 #ifndef __AVX2__
 
-static inline size_t csyncmer_simd_count_singlestrand(
+static inline size_t csyncmer_simd_count_singlestrand_unsafe(
     const char* sequence, size_t length, size_t K, size_t S
 ) {
     (void)sequence; (void)length; (void)K; (void)S;
-    fprintf(stderr, "csyncmer_simd_count_singlestrand requires AVX2 (-march=native or -mavx2)\n");
+    fprintf(stderr, "csyncmer_simd_count_singlestrand_unsafe requires AVX2 (-march=native or -mavx2)\n");
     exit(1);
 }
 
-static inline size_t csyncmer_simd_positions_singlestrand(
+static inline size_t csyncmer_simd_positions_singlestrand_unsafe(
     const char* sequence, size_t length, size_t K, size_t S,
     uint32_t* out_positions, size_t max_positions
 ) {
     (void)sequence; (void)length; (void)K; (void)S;
     (void)out_positions; (void)max_positions;
-    fprintf(stderr, "csyncmer_simd_positions_singlestrand requires AVX2 (-march=native or -mavx2)\n");
+    fprintf(stderr, "csyncmer_simd_positions_singlestrand_unsafe requires AVX2 (-march=native or -mavx2)\n");
     exit(1);
 }
 
-static inline size_t csyncmer_simd_count(
+static inline size_t csyncmer_simd_count_unsafe(
     const char* sequence, size_t length, size_t K, size_t S
 ) {
     (void)sequence; (void)length; (void)K; (void)S;
-    fprintf(stderr, "csyncmer_simd_count requires AVX2 (-march=native or -mavx2)\n");
+    fprintf(stderr, "csyncmer_simd_count_unsafe requires AVX2 (-march=native or -mavx2)\n");
     exit(1);
 }
 
-static inline size_t csyncmer_simd_positions(
+static inline size_t csyncmer_simd_positions_unsafe(
     const char* sequence, size_t length, size_t K, size_t S,
     uint32_t* out_positions, uint8_t* out_strands, size_t max_positions
 ) {
     (void)sequence; (void)length; (void)K; (void)S;
     (void)out_positions; (void)out_strands; (void)max_positions;
-    fprintf(stderr, "csyncmer_simd_positions requires AVX2 (-march=native or -mavx2)\n");
+    fprintf(stderr, "csyncmer_simd_positions_unsafe requires AVX2 (-march=native or -mavx2)\n");
     exit(1);
 }
 
 #endif  // !__AVX2__
 
 // ============================================================================
-// Ambiguity (N) handling
+// Default API: split at N's and other non-ACGT letters
 // ============================================================================
-// IMPORTANT: the core routines above assume the input contains ONLY A/C/G/T
-// (either case). Any other byte -- notably 'N' -- is mapped to 'A' by
-// csyncmer_pack_base()/csyncmer_init_ascii_to_idx(), so a run of Ns is silently
-// hashed as poly-A and yields spurious syncmers. Reference assemblies routinely
-// contain megabases of N, so callers must not pass such sequence to the core
-// routines directly.
+// The *_unsafe routines above assume the input contains ONLY A/C/G/T (either
+// case). Any other byte -- notably 'N' -- gives wrong syncmers: around it in the
+// SIMD code, and in everything after it in the scalar code and the iterators.
 //
-// The wrappers below do the segmentation for you: they split the input at runs
-// of non-ACGT characters, run the requested core routine on each ACGT-only
-// segment, and translate the returned offsets back into coordinates of the
-// original sequence. Segments shorter than K produce no syncmers, matching the
-// convention that a syncmer may never span an ambiguous base.
+// The functions below run them on each ACGT-only segment, and translate the
+// positions back into coordinates of the original sequence. Segments shorter than
+// K produce no syncmers: a syncmer never spans an ambiguous base. The cost is one
+// scan for the segment boundaries, 32 bytes at a time with AVX2.
 //
-// Cost is one linear scan for the segment boundaries, 32 bytes at a time with
-// AVX2; the hot loops stay branch-free.
-//
-// On a buffer too small to hold every position, the positions wrappers return 0
-// and print to stderr, exactly like the core routines -- never a truncated
-// partial count.
+// If the output buffer is too small they return 0 and print to stderr, like the
+// *_unsafe routines -- never a truncated partial count.
 
 static inline int csyncmer_is_acgt(char c) {
     switch (c) {
@@ -1555,28 +1548,37 @@ static inline int csyncmer_is_acgt_only(const char* sequence, size_t length) {
     return csyncmer_acgt_run_end(sequence, length, 0, 1) >= length;
 }
 
-// Like the core routines, these return 0 (and print to stderr) if the output
-// buffer is too small -- never a truncated partial count.
-#define CSYNCMER_DEFINE_SEGMENTED_POSITIONS(WRAPPER, CORE, COUNT_CORE)          \
-static inline size_t WRAPPER(                                                  \
-    const char* sequence, size_t length, size_t K, size_t S,                   \
-    uint32_t* out_positions, size_t max_positions                              \
+#define CSYNCMER_DEFINE_SEGMENTED_COUNT(NAME)                                  \
+static inline size_t NAME(                                                     \
+    const char* sequence, size_t length, size_t K, size_t S                    \
 ) {                                                                            \
-    if (!out_positions) return 0;                                              \
+    if (!sequence) return 0;                                                   \
     size_t cursor = 0, beg = 0, end = 0, total = 0;                            \
-    while (csyncmer_next_acgt_segment(sequence, length, &cursor, &beg, &end)) { \
+    while (csyncmer_next_acgt_segment(sequence, length, &cursor, &beg, &end)) {\
+        if (end - beg >= K)                                                    \
+            total += NAME##_unsafe(sequence + beg, end - beg, K, S);           \
+    }                                                                          \
+    return total;                                                              \
+}
+
+/* STRANDS_PARAM and STRANDS_ARG are empty for single-strand functions */
+#define CSYNCMER_DEFINE_SEGMENTED_POSITIONS(NAME, COUNT, STRANDS_PARAM, STRANDS_ARG)\
+static inline size_t NAME(                                                     \
+    const char* sequence, size_t length, size_t K, size_t S,                   \
+    uint32_t* out_positions, STRANDS_PARAM size_t max_positions                \
+) {                                                                            \
+    if (!sequence || !out_positions) return 0;                                 \
+    size_t cursor = 0, beg = 0, end = 0, total = 0;                            \
+    while (csyncmer_next_acgt_segment(sequence, length, &cursor, &beg, &end)) {\
         size_t seg_len = end - beg;                                            \
         if (seg_len < K) continue;                                             \
         size_t room = max_positions - total;                                   \
-        size_t n = CORE(sequence + beg, seg_len, K, S,                          \
-                        out_positions + total, room);                          \
-        if (n == 0 && room < seg_len - K + 1) {                                \
-            /* CORE returns 0 both for "no syncmers here" and for "output       \
-               buffer too small"; the two are ambiguous only when room is below \
-               the segment's theoretical maximum. Disambiguate, so an overflow  \
-               is never reported as a valid partial total. */                  \
-            if (COUNT_CORE(sequence + beg, seg_len, K, S) > 0) return 0;        \
-        }                                                                      \
+        size_t n = NAME##_unsafe(sequence + beg, seg_len, K, S,                \
+                                 out_positions + total, STRANDS_ARG room);     \
+        /* 0 means either "no syncmers here" or "output buffer too small". Tell\
+           them apart, so an overflow is never reported as a valid total. */   \
+        if (n == 0 && room < seg_len - K + 1 &&                                \
+            COUNT##_unsafe(sequence + beg, seg_len, K, S) > 0) return 0;       \
         for (size_t i = 0; i < n; i++)                                         \
             out_positions[total + i] += (uint32_t)beg;                         \
         total += n;                                                            \
@@ -1584,53 +1586,19 @@ static inline size_t WRAPPER(                                                  \
     return total;                                                              \
 }
 
-#define CSYNCMER_DEFINE_SEGMENTED_COUNT(WRAPPER, CORE)                         \
-static inline size_t WRAPPER(                                                  \
-    const char* sequence, size_t length, size_t K, size_t S                    \
-) {                                                                            \
-    size_t cursor = 0, beg = 0, end = 0, total = 0;                            \
-    while (csyncmer_next_acgt_segment(sequence, length, &cursor, &beg, &end)) { \
-        size_t seg_len = end - beg;                                            \
-        if (seg_len < K) continue;                                             \
-        total += CORE(sequence + beg, seg_len, K, S);                          \
-    }                                                                          \
-    return total;                                                              \
-}
+#define CSYNCMER_STRANDS_PARAM uint8_t* out_strands,
+#define CSYNCMER_STRANDS_ARG out_strands ? out_strands + total : NULL,
 
-CSYNCMER_DEFINE_SEGMENTED_COUNT(csyncmer_simd_count_with_n_singlestrand,
-                                csyncmer_simd_count_singlestrand)
-CSYNCMER_DEFINE_SEGMENTED_COUNT(csyncmer_simd_count_with_n,
-                                csyncmer_simd_count)
-CSYNCMER_DEFINE_SEGMENTED_POSITIONS(csyncmer_simd_positions_with_n_singlestrand,
-                                    csyncmer_simd_positions_singlestrand,
-                                    csyncmer_simd_count_singlestrand)
+#define CSYNCMER_DEFINE_SEGMENTED(API)                                         \
+CSYNCMER_DEFINE_SEGMENTED_COUNT(API##_count)                                   \
+CSYNCMER_DEFINE_SEGMENTED_COUNT(API##_count_singlestrand)                      \
+CSYNCMER_DEFINE_SEGMENTED_POSITIONS(API##_positions, API##_count,              \
+                                    CSYNCMER_STRANDS_PARAM, CSYNCMER_STRANDS_ARG) \
+CSYNCMER_DEFINE_SEGMENTED_POSITIONS(API##_positions_singlestrand,              \
+                                    API##_count_singlestrand, , )
 
-// Canonical positions also emit a strand byte per syncmer.
-static inline size_t csyncmer_simd_positions_with_n(
-    const char* sequence, size_t length, size_t K, size_t S,
-    uint32_t* out_positions, uint8_t* out_strands, size_t max_positions
-) {
-    if (!out_positions) return 0;
-    size_t cursor = 0, beg = 0, end = 0, total = 0;
-    while (csyncmer_next_acgt_segment(sequence, length, &cursor, &beg, &end)) {
-        size_t seg_len = end - beg;
-        if (seg_len < K) continue;
-        size_t room = max_positions - total;
-        size_t n = csyncmer_simd_positions(
-            sequence + beg, seg_len, K, S, out_positions + total,
-            out_strands ? out_strands + total : NULL, room);
-        if (n == 0 && room < seg_len - K + 1) {
-            /* See CSYNCMER_DEFINE_SEGMENTED_POSITIONS: distinguish an empty
-               segment from an output-buffer overflow. */
-            if (csyncmer_simd_count(
-                    sequence + beg, seg_len, K, S) > 0) return 0;
-        }
-        for (size_t i = 0; i < n; i++)
-            out_positions[total + i] += (uint32_t)beg;
-        total += n;
-    }
-    return total;
-}
+CSYNCMER_DEFINE_SEGMENTED(csyncmer_simd)
+CSYNCMER_DEFINE_SEGMENTED(csyncmer_exact)
 
 // ============================================================================
 // Deprecated names (v1.0.0)
@@ -1644,46 +1612,46 @@ static inline size_t csyncmer_twostack_simd_32_canonical_positions(
     const char* sequence, size_t length, size_t K, size_t S, uint32_t* out_positions,
     uint8_t* out_strands, size_t max_positions
 ) {
-    return csyncmer_simd_positions(sequence, length, K, S, out_positions, out_strands, max_positions);
+    return csyncmer_simd_positions_unsafe(sequence, length, K, S, out_positions, out_strands, max_positions);
 }
 static inline size_t csyncmer_twostack_simd_32_canonical_count(
     const char* sequence, size_t length, size_t K, size_t S
 ) {
-    return csyncmer_simd_count(sequence, length, K, S);
+    return csyncmer_simd_count_unsafe(sequence, length, K, S);
 }
 static inline size_t csyncmer_twostack_simd_32_positions(
     const char* sequence, size_t length, size_t K, size_t S,
     uint32_t* out_positions, size_t max_positions
 ) {
-    return csyncmer_simd_positions_singlestrand(sequence, length, K, S, out_positions, max_positions);
+    return csyncmer_simd_positions_singlestrand_unsafe(sequence, length, K, S, out_positions, max_positions);
 }
 static inline size_t csyncmer_twostack_simd_32_count(
     const char* sequence, size_t length, size_t K, size_t S
 ) {
-    return csyncmer_simd_count_singlestrand(sequence, length, K, S);
+    return csyncmer_simd_count_singlestrand_unsafe(sequence, length, K, S);
 }
 static inline size_t csyncmer_canonical_rescan_32_positions(
     const char* sequence, size_t length, size_t K, size_t S, uint32_t* out_positions,
     uint8_t* out_strands, size_t max_positions
 ) {
-    return csyncmer_exact_positions(sequence, length, K, S, out_positions, out_strands, max_positions);
+    return csyncmer_exact_positions_unsafe(sequence, length, K, S, out_positions, out_strands, max_positions);
 }
 static inline size_t csyncmer_canonical_rescan_32_count(
     const char* sequence, size_t length, size_t K, size_t S
 ) {
-    return csyncmer_exact_count(sequence, length, K, S);
+    return csyncmer_exact_count_unsafe(sequence, length, K, S);
 }
 static inline size_t csyncmer_rescan_32_positions(
     const char* sequence, size_t length, size_t K, size_t S,
     uint32_t* out_positions, size_t max_positions
 ) {
-    return csyncmer_exact_positions_singlestrand(sequence, length, K, S, out_positions, max_positions);
+    return csyncmer_exact_positions_singlestrand_unsafe(sequence, length, K, S, out_positions, max_positions);
 }
 static inline size_t csyncmer_rescan_32_count(
     const char* sequence, size_t length, size_t K, size_t S,
     size_t* num_syncmers
 ) {
-    size_t n = csyncmer_exact_count_singlestrand(sequence, length, K, S);
+    size_t n = csyncmer_exact_count_singlestrand_unsafe(sequence, length, K, S);
     if (num_syncmers) *num_syncmers = n;
     return n;
 }
@@ -1691,23 +1659,23 @@ static inline size_t csyncmer_segmented_canonical_positions(
     const char* sequence, size_t length, size_t K, size_t S, uint32_t* out_positions,
     uint8_t* out_strands, size_t max_positions
 ) {
-    return csyncmer_simd_positions_with_n(sequence, length, K, S, out_positions, out_strands, max_positions);
+    return csyncmer_simd_positions(sequence, length, K, S, out_positions, out_strands, max_positions);
 }
 static inline size_t csyncmer_segmented_canonical_count(
     const char* sequence, size_t length, size_t K, size_t S
 ) {
-    return csyncmer_simd_count_with_n(sequence, length, K, S);
+    return csyncmer_simd_count(sequence, length, K, S);
 }
 static inline size_t csyncmer_segmented_positions(
     const char* sequence, size_t length, size_t K, size_t S,
     uint32_t* out_positions, size_t max_positions
 ) {
-    return csyncmer_simd_positions_with_n_singlestrand(sequence, length, K, S, out_positions, max_positions);
+    return csyncmer_simd_positions_singlestrand(sequence, length, K, S, out_positions, max_positions);
 }
 static inline size_t csyncmer_segmented_count(
     const char* sequence, size_t length, size_t K, size_t S
 ) {
-    return csyncmer_simd_count_with_n_singlestrand(sequence, length, K, S);
+    return csyncmer_simd_count_singlestrand(sequence, length, K, S);
 }
 static inline CsyncmerIterator* csyncmer_iterator_create_canonical_64(
     const char* sequence, size_t length, size_t K, size_t S

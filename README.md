@@ -22,7 +22,7 @@ uint32_t positions[10000];
 uint8_t strands[10000];  // 0=forward, 1=RC had minimal s-mer
 
 #ifdef __AVX2__
-// AVX2 (~1900 MB/s, 16-bit hash approximation)
+// AVX2 (~1600 MB/s, 16-bit hash approximation)
 size_t n = csyncmer_simd_positions(seq, len, K, S, positions, strands, 10000);
 #else
 // Scalar (~300 MB/s, exact 32-bit hashes)
@@ -49,25 +49,24 @@ gcc -std=c11 -o example -march=native example.c
 
 | Function | Output | Speed | Notes |
 |----------|--------|-------|-------|
-| `csyncmer_simd_positions` | Positions + strands | ~1900 MB/s | AVX2 |
-| `csyncmer_simd_count` | Count | ~3100 MB/s | AVX2, fastest |
+| `csyncmer_simd_positions` | Positions + strands | ~1600 MB/s | AVX2 |
+| `csyncmer_simd_count` | Count | ~2800 MB/s | AVX2 |
 | `csyncmer_exact_positions`, `csyncmer_exact_count` | Same | ~300 MB/s | Scalar, portable, exact |
-| `csyncmer_iterator_*` | Positions + strands | ~285 MB/s | Scalar, portable, exact |
+| `csyncmer_iterator_*` | Positions + strands | ~285 MB/s | Scalar, portable, exact, no N's |
 
 These are canonical (strand-independent). If all your sequences are on the same strand, add `_singlestrand` to the name: about 1.3x faster, and no strands in the output.
 
 Parameters must satisfy `2 <= s < k` and `length >= k`; `s == 1` is rejected because a 1-base s-mer
 degenerates the rolling-hash delay ring.
 
-**Alphabet caveat:** The functions above are optimized for efficiency and assume the sequence contains **only**
-`A/C/G/T/a/c/g/t`. N's are mapped to `A`. For general sequences containing N's, use:
+**Alphabet caveat:** The `simd` and `exact` functions split the input at N's and other non-ACGT letters, so no syncmer spans one. Positions refer to the original sequence.
 
-| Function | Output |
-|----------|--------|
-| `csyncmer_simd_positions_with_n` | Positions + strands |
-| `csyncmer_simd_count_with_n` | Count |
+If you are sure the sequence contains **only** `A/C/G/T/a/c/g/t`, the `_unsafe` versions skip that check. Anything else in the input gives wrong syncmers, and the same goes for the iterators.
 
-These split the input at N's and other non-ACGT letters, so no syncmer spans one. Positions refer to the original sequence.
+| Function | Speed |
+|----------|-------|
+| `csyncmer_simd_positions_unsafe` | ~1900 MB/s |
+| `csyncmer_simd_count_unsafe` | ~3100 MB/s |
 
 **Accuracy caveat:** the `simd` functions compare 16-bit hashes, so a few syncmers differ from the
 `exact` functions: about 0.02% at k=31/s=15, 1.5% at k=1052/s=31. Don't mix the two in
@@ -78,7 +77,7 @@ Speeds measured on chr19 (59 MB), k=31/s=15, best-of-6, Intel Core Ultra 5 135H 
 
 The `simd` functions need AVX2 (`-march=native` or `-mavx2`). Without it, use the `exact` functions or the iterators.
 
-On chr19 at k=31/s=15, `csyncmer_simd_positions` is about 3.5x faster than [simd-minimizers](https://github.com/rust-seq/simd-minimizers) v2.3 (Rust SIMD).
+On chr19 at k=31/s=15, `csyncmer_simd_positions` is about 3x faster than [simd-minimizers](https://github.com/rust-seq/simd-minimizers) v2.3 (Rust SIMD).
 
 ### Benchmarking
 

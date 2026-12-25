@@ -444,7 +444,7 @@ int run_full_benchmark(char *fasta_filename, int K, int S, char *output_file){
     size_t twostack_count;
     printf("[[SYNCMERS nth32 twostack-count]]\n");
     start_time = clock();
-    twostack_count = csyncmer_simd_count_singlestrand(sequence_input, sequence_input_length, K, S);
+    twostack_count = csyncmer_simd_count_singlestrand_unsafe(sequence_input, sequence_input_length, K, S);
     end_time = clock();
     printf("[NTH32_TWOSTACK_COUNT]:: COMPUTED %zu CLOSED SYNCMERS\n", twostack_count);
     print_benchmark("NTH32_TWOSTACK_COUNT", start_time, end_time, fasta_filename, filePtr);
@@ -456,7 +456,7 @@ int run_full_benchmark(char *fasta_filename, int K, int S, char *output_file){
         uint32_t* positions = (uint32_t*)aligned_alloc(32, max_positions * sizeof(uint32_t));
         if (positions) {
             start_time = clock();
-            size_t count = csyncmer_simd_positions_singlestrand(sequence_input, sequence_input_length, K, S, positions, max_positions);
+            size_t count = csyncmer_simd_positions_singlestrand_unsafe(sequence_input, sequence_input_length, K, S, positions, max_positions);
             end_time = clock();
             printf("[NTH32_TWOSTACK_POS]:: COMPUTED %zu CLOSED SYNCMERS\n", count);
             print_benchmark("NTH32_TWOSTACK_POS", start_time, end_time, fasta_filename, filePtr);
@@ -471,7 +471,7 @@ int run_full_benchmark(char *fasta_filename, int K, int S, char *output_file){
     size_t canon_twostack_count;
     printf("[[SYNCMERS nth32 canonical-twostack-count]]\n");
     start_time = clock();
-    canon_twostack_count = csyncmer_simd_count(sequence_input, sequence_input_length, K, S);
+    canon_twostack_count = csyncmer_simd_count_unsafe(sequence_input, sequence_input_length, K, S);
     end_time = clock();
     printf("[NTH32_CANON_TWOSTACK_COUNT]:: COMPUTED %zu CLOSED SYNCMERS\n", canon_twostack_count);
     print_benchmark("NTH32_CANON_TWOSTACK_COUNT", start_time, end_time, fasta_filename, filePtr);
@@ -484,7 +484,7 @@ int run_full_benchmark(char *fasta_filename, int K, int S, char *output_file){
         uint8_t* strands = (uint8_t*)aligned_alloc(32, max_positions);
         if (positions && strands) {
             start_time = clock();
-            size_t count = csyncmer_simd_positions(
+            size_t count = csyncmer_simd_positions_unsafe(
                 sequence_input, sequence_input_length, K, S, positions, strands, max_positions);
             end_time = clock();
             printf("[NTH32_CANON_TWOSTACK_POS]:: COMPUTED %zu CLOSED SYNCMERS\n", count);
@@ -653,7 +653,7 @@ int run_quick_benchmark(char *fasta_filename, int K, int S, const char *filter){
                 size_t num = 0;
                 for (int r = 0; r < QUICK_BENCH_RUNS; r++) {
                     clock_t start = clock();
-                    num = csyncmer_exact_positions(
+                    num = csyncmer_exact_positions_unsafe(
                         sequence, length, K, S, positions, strands, length);
                     double elapsed = (double)(clock() - start) / CLOCKS_PER_SEC;
                     if (elapsed < best) best = elapsed;
@@ -684,7 +684,7 @@ int run_quick_benchmark(char *fasta_filename, int K, int S, const char *filter){
             double best = 1e9;
             for (int r = 0; r < QUICK_BENCH_RUNS; r++) {
                 clock_t start = clock();
-                twostack_count = csyncmer_simd_count_singlestrand(sequence, length, K, S);
+                twostack_count = csyncmer_simd_count_singlestrand_unsafe(sequence, length, K, S);
                 double elapsed = (double)(clock() - start) / CLOCKS_PER_SEC;
                 if (elapsed < best) best = elapsed;
             }
@@ -699,7 +699,7 @@ int run_quick_benchmark(char *fasta_filename, int K, int S, const char *filter){
                 size_t count = 0;
                 for (int r = 0; r < QUICK_BENCH_RUNS; r++) {
                     clock_t start = clock();
-                    count = csyncmer_simd_positions_singlestrand(sequence, length, K, S, positions, max_positions);
+                    count = csyncmer_simd_positions_singlestrand_unsafe(sequence, length, K, S, positions, max_positions);
                     double elapsed = (double)(clock() - start) / CLOCKS_PER_SEC;
                     if (elapsed < best) best = elapsed;
                 }
@@ -716,7 +716,7 @@ int run_quick_benchmark(char *fasta_filename, int K, int S, const char *filter){
             double best = 1e9;
             for (int r = 0; r < QUICK_BENCH_RUNS; r++) {
                 clock_t start = clock();
-                canon_twostack_count = csyncmer_simd_count(sequence, length, K, S);
+                canon_twostack_count = csyncmer_simd_count_unsafe(sequence, length, K, S);
                 double elapsed = (double)(clock() - start) / CLOCKS_PER_SEC;
                 if (elapsed < best) best = elapsed;
             }
@@ -732,7 +732,7 @@ int run_quick_benchmark(char *fasta_filename, int K, int S, const char *filter){
                 size_t count = 0;
                 for (int r = 0; r < QUICK_BENCH_RUNS; r++) {
                     clock_t start = clock();
-                    count = csyncmer_simd_positions(
+                    count = csyncmer_simd_positions_unsafe(
                         sequence, length, K, S, positions, strands, max_positions);
                     double elapsed = (double)(clock() - start) / CLOCKS_PER_SEC;
                     if (elapsed < best) best = elapsed;

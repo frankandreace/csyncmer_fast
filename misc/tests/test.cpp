@@ -123,12 +123,12 @@ void test_rescan_exact_capacity(){
     const char* sequence = "ACGTTGCATGTCGCATGATGCATGAGAGCTACGTTGCATGTCGCATGATGCATGAGAGCT";
     size_t length = strlen(sequence);
     size_t K = 15, S = 8;
-    size_t count = csyncmer_exact_count_singlestrand(sequence, length, K, S);
+    size_t count = csyncmer_exact_count_singlestrand_unsafe(sequence, length, K, S);
     assert(count > 0);
 
     uint32_t* positions = (uint32_t*)malloc(count * sizeof(uint32_t));
     assert(positions != NULL);
-    size_t positions_count = csyncmer_exact_positions_singlestrand(
+    size_t positions_count = csyncmer_exact_positions_singlestrand_unsafe(
         sequence, length, K, S, positions, count);
     assert(positions_count == count);
     free(positions);
@@ -145,7 +145,7 @@ void test_canonical_fallback_strands(){
 
     // Fewer than 64 k-mers forces the public SIMD API through scalar fallback.
     assert(length - K + 1 < 64);
-    size_t count = csyncmer_simd_positions(
+    size_t count = csyncmer_simd_positions_unsafe(
         sequence, length, K, S, positions, strands, 64);
     assert(count > 0);
 
@@ -175,22 +175,22 @@ void test_simd_zero_rotation(){
     assert(((S - 1) * 7) % 32 == 0);
 
     // The scalar rescan is exact, so it pins down the expected answer.
-    size_t expected = csyncmer_exact_count(sequence, length, K, S);
+    size_t expected = csyncmer_exact_count_unsafe(sequence, length, K, S);
     assert(expected > 0);
 
-    size_t simd = csyncmer_simd_count(
+    size_t simd = csyncmer_simd_count_unsafe(
         sequence, length, K, S);
     assert(simd == expected);
 
     uint32_t positions[4096];
     uint8_t strands[4096];
-    size_t positions_count = csyncmer_simd_positions(
+    size_t positions_count = csyncmer_simd_positions_unsafe(
         sequence, length, K, S, positions, strands, 4096);
     assert(positions_count == expected);
 
     uint32_t exact_positions[4096];
     uint8_t exact_strands[4096];
-    size_t exact_count = csyncmer_exact_positions(
+    size_t exact_count = csyncmer_exact_positions_unsafe(
         sequence, length, K, S, exact_positions, exact_strands, 4096);
     assert(exact_count == expected);
     for (size_t i = 0; i < expected; ++i) {
@@ -211,11 +211,11 @@ void test_rejects_s_below_two(){
     uint32_t positions[64];
     uint8_t strands[64];
 
-    assert(csyncmer_exact_count_singlestrand(sequence, length, 15, 1) == 0);
-    assert(csyncmer_exact_count(sequence, length, 15, 1) == 0);
+    assert(csyncmer_exact_count_singlestrand_unsafe(sequence, length, 15, 1) == 0);
+    assert(csyncmer_exact_count_unsafe(sequence, length, 15, 1) == 0);
 #ifdef __AVX2__
-    assert(csyncmer_simd_count_singlestrand(sequence, length, 15, 1) == 0);
-    assert(csyncmer_simd_positions(
+    assert(csyncmer_simd_count_singlestrand_unsafe(sequence, length, 15, 1) == 0);
+    assert(csyncmer_simd_positions_unsafe(
         sequence, length, 15, 1, positions, strands, 64) == 0);
 #else
     (void)positions; (void)strands;
@@ -224,7 +224,7 @@ void test_rejects_s_below_two(){
     assert(csyncmer_iterator_create(sequence, length, 15, 1) == NULL);
 
     // s == 2 remains valid.
-    assert(csyncmer_exact_count(sequence, length, 15, 2) > 0);
+    assert(csyncmer_exact_count_unsafe(sequence, length, 15, 2) > 0);
 
     printf("[TEST] rejects_s_below_two: PASSED\n");
 }
@@ -491,7 +491,7 @@ size_t count_nthash32_syncmers_twostack_simd(const char *sequence_input, size_t 
     uint32_t* positions = (uint32_t*)aligned_alloc(32, max_positions * sizeof(uint32_t));
     if (!positions) return 0;
 
-    size_t num_syncmers = csyncmer_simd_positions_singlestrand(sequence_input, len, K, S, positions, max_positions);
+    size_t num_syncmers = csyncmer_simd_positions_singlestrand_unsafe(sequence_input, len, K, S, positions, max_positions);
     printf("[NTHASH32_TWOSTACK_SIMD]:: COMPUTED %zu CLOSED SYNCMERS\n", num_syncmers);
     free(positions);
     return num_syncmers;
@@ -503,7 +503,7 @@ size_t count_nthash32_syncmers_simd_positions(const char *sequence_input, size_t
     uint32_t* positions = (uint32_t*)aligned_alloc(32, max_positions * sizeof(uint32_t));
     if (!positions) return 0;
 
-    size_t num_syncmers = csyncmer_simd_positions_singlestrand(sequence_input, len, K, S, positions, max_positions);
+    size_t num_syncmers = csyncmer_simd_positions_singlestrand_unsafe(sequence_input, len, K, S, positions, max_positions);
     printf("[NTHASH32_SYNCMERS_SIMD]:: COMPUTED %zu CLOSED SYNCMERS\n", num_syncmers);
 
     free(positions);
@@ -512,7 +512,7 @@ size_t count_nthash32_syncmers_simd_positions(const char *sequence_input, size_t
 
 size_t count_nthash32_canonical_twostack_simd_count(const char *sequence_input, size_t K, size_t S) {
     size_t len = strlen(sequence_input);
-    size_t num_syncmers = csyncmer_simd_count(sequence_input, len, K, S);
+    size_t num_syncmers = csyncmer_simd_count_unsafe(sequence_input, len, K, S);
     printf("[NTHASH32_CANONICAL_TWOSTACK_COUNT]:: COMPUTED %zu CLOSED SYNCMERS\n", num_syncmers);
     return num_syncmers;
 }
@@ -529,7 +529,7 @@ size_t count_nthash32_canonical_twostack_simd_positions(const char *sequence_inp
         return 0;
     }
 
-    size_t num_syncmers = csyncmer_simd_positions(
+    size_t num_syncmers = csyncmer_simd_positions_unsafe(
         sequence_input, len, K, S, positions, strands, max_positions);
 
     *fw_count = 0;
@@ -710,7 +710,7 @@ int run_correctness_check(char *sequence_input, int K, int S){
     printf("\n=== TESTING NTHASH32 CANONICAL SIMD IMPLEMENTATIONS ===\n");
 
     // Get 32-bit scalar canonical as reference (same hash values as SIMD)
-    size_t num_nthash32_canonical_scalar = csyncmer_exact_count(
+    size_t num_nthash32_canonical_scalar = csyncmer_exact_count_unsafe(
         sequence_input, strlen(sequence_input), K, S);
     printf("[NTHASH32_CANONICAL_SCALAR]:: COMPUTED %zu CLOSED SYNCMERS\n", num_nthash32_canonical_scalar);
 

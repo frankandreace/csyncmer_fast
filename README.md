@@ -78,8 +78,6 @@ Speeds measured on chr19 (59 MB), k=31/s=15, best-of-6, Intel Core Ultra 5 135H 
 
 The `simd` functions need AVX2 (`-march=native` or `-mavx2`). Without it, use the `exact` functions or the iterators.
 
-The v1.0.0 names (`csyncmer_twostack_simd_32_*`, `csyncmer_rescan_32_*`, ...) still work.
-
 On chr19 at k=31/s=15, `csyncmer_simd_positions` is about 3.5x faster than [simd-minimizers](https://github.com/rust-seq/simd-minimizers) v2.3 (Rust SIMD).
 
 ### Benchmarking

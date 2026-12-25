@@ -113,7 +113,7 @@ static inline uint32_t csyncmer_rotr7_32(uint32_t x) {
     return (x >> 7) | (x << 25);
 }
 
-#define CSYNCMER_DEFINE_RESCAN_32(FUNC_NAME, CANONICAL)                        \
+#define CSYNCMER_DEFINE_RESCAN_32(FUNC_NAME, CANONICAL, HASH_MASK)             \
 static inline size_t FUNC_NAME(                                                \
     const char* sequence,                                                      \
     size_t length,                                                             \
@@ -192,6 +192,7 @@ static inline size_t FUNC_NAME(                                                \
     if (CANONICAL) {                                                           \
         effective_hash = (fw_hash <= rc_hash) ? fw_hash : rc_hash;             \
     }                                                                          \
+    effective_hash &= HASH_MASK;                                               \
     hash_buffer[0] = effective_hash;                                           \
     if (strand_buffer) strand_buffer[0] = (fw_hash <= rc_hash) ? 0 : 1;        \
                                                                                \
@@ -217,6 +218,7 @@ static inline size_t FUNC_NAME(                                                \
         } else {                                                               \
             effective_hash = fw_hash;                                          \
         }                                                                      \
+        effective_hash &= HASH_MASK;                                           \
         hash_buffer[i & buf_mask] = effective_hash;                            \
         if (strand_buffer) {                                                   \
             strand_buffer[i & buf_mask] = (fw_hash <= rc_hash) ? 0 : 1;        \
@@ -270,6 +272,7 @@ static inline size_t FUNC_NAME(                                                \
         } else {                                                               \
             effective_hash = fw_hash;                                          \
         }                                                                      \
+        effective_hash &= HASH_MASK;                                           \
         hash_buffer[i & buf_mask] = effective_hash;                            \
         if (strand_buffer) {                                                   \
             strand_buffer[i & buf_mask] = (fw_hash <= rc_hash) ? 0 : 1;        \
@@ -318,12 +321,12 @@ static inline size_t FUNC_NAME(                                                \
     return syncmer_count;                                                      \
 }
 
-/* Generate forward and canonical RESCAN internal functions.
-   These are internal: used as fallback by twostack SIMD for small inputs
-   (num_kmers < 64).
-   Public API: csyncmer_exact_*. */
-CSYNCMER_DEFINE_RESCAN_32(csyncmer_rescan_32_, 0)
-CSYNCMER_DEFINE_RESCAN_32(csyncmer_canonical_rescan_32_, 1)
+/* Internal functions. The 32-bit ones are behind csyncmer_exact_*. The 16-bit ones
+   compare the same hash bits as the SIMD code, which uses them below 64 k-mers. */
+CSYNCMER_DEFINE_RESCAN_32(csyncmer_rescan_32_, 0, 0xFFFFFFFFu)
+CSYNCMER_DEFINE_RESCAN_32(csyncmer_canonical_rescan_32_, 1, 0xFFFFFFFFu)
+CSYNCMER_DEFINE_RESCAN_32(csyncmer_rescan_16_, 0, 0xFFFF0000u)
+CSYNCMER_DEFINE_RESCAN_32(csyncmer_canonical_rescan_16_, 1, 0xFFFF0000u)
 
 // ============================================================================
 // Scalar API, exact 32-bit hashes
@@ -1100,7 +1103,7 @@ static inline void csyncmer_pack_seq_2bit(
 //     first <= all the others    or    last < all the others
 // which needs no positions, only the sliding minimum of the hashes.
 //
-// Falls back to scalar RESCAN (full 32-bit comparison) when num_kmers < 64.
+// Falls back to scalar RESCAN, on the same 16 bits, when num_kmers < 64.
 //
 // Results are collected as bitmaps, one 16-bit word per lane for every 16
 // iterations (a "row"), and turned into positions once the tile is done.
@@ -1132,9 +1135,9 @@ static inline __attribute__((always_inline)) size_t csyncmer_twostack_simd_32_(
     if (num_kmers < 64) {
         if (!COLLECT) { out_positions = NULL; out_strands = NULL; }
         return CANONICAL
-            ? csyncmer_canonical_rescan_32_(sequence, length, K, S,
+            ? csyncmer_canonical_rescan_16_(sequence, length, K, S,
                                             out_positions, out_strands, max_positions)
-            : csyncmer_rescan_32_(sequence, length, K, S,
+            : csyncmer_rescan_16_(sequence, length, K, S,
                                   out_positions, NULL, max_positions);
     }
 
@@ -1630,7 +1633,7 @@ static inline size_t csyncmer_simd_positions_with_n(
 }
 
 // ============================================================================
-// Deprecated names (v1.0.0), same behaviour as before
+// Deprecated names (v1.0.0)
 // ============================================================================
 // Mind the naming: here the plain names are the single-strand ones.
 

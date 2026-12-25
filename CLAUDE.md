@@ -30,7 +30,7 @@ make clean && make
   `first <= all others` or `last < all others`. That needs only the minimum value.
 - Hits are pushed into bitmaps (`_mm256_avg_epu16` shifts in one bit) and decoded
   to positions per tile. The strand is that of the end s-mer that is the minimum.
-- Falls back to RESCAN (full 32-bit comparison) only for num_kmers < 64.
+- Falls back to scalar RESCAN on the same 16 bits (`csyncmer_*rescan_16_`) only for num_kmers < 64.
 
 ### RESCAN (Scalar Iterator)
 - O(1) amortized: only rescans window when minimum falls out (~6% of iterations)

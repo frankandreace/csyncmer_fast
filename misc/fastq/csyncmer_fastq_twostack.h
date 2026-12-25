@@ -56,7 +56,7 @@ static inline void FUNC_NAME(                                                  \
         for (int i = 0; i < 8; i++) {                                          \
             if (per_lane_kmers[i] > 0) {                                       \
                 if (CANONICAL && COLLECT_POSITIONS) {                           \
-                    out_counts[i] = csyncmer_canonical_rescan_32_(             \
+                    out_counts[i] = csyncmer_canonical_rescan_16_(             \
                         sequences[i], lengths[i], K, S,                        \
                         out_positions[i], out_strands[i], max_per_read);       \
                 }                                                              \
@@ -505,7 +505,7 @@ static inline void FUNC_NAME(                                                  \
         for (int i = 0; i < 8; i++) {                                          \
             if (per_lane_kmers[i] > 0) {                                       \
                 if (CANONICAL && COLLECT_POSITIONS) {                           \
-                    out_counts[i] = csyncmer_canonical_rescan_32_(             \
+                    out_counts[i] = csyncmer_canonical_rescan_16_(             \
                         sequences[i], lengths[i], K, S,                        \
                         out_positions[i], out_strands[i], max_per_read);       \
                 }                                                              \

@@ -18,34 +18,25 @@ const char* seq = "ACGTACGTACGT...";
 size_t len = strlen(seq);
 size_t K = 31, S = 15;
 
-// AVX2 SIMD batch API (~4000 MB/s, 16-bit hash approximation)
-#ifdef __AVX2__
-size_t count = csyncmer_twostack_simd_32_count(seq, len, K, S);
-
 uint32_t positions[10000];
 uint8_t strands[10000];  // 0=forward, 1=RC had minimal s-mer
-size_t n = csyncmer_twostack_simd_32_canonical_positions(
-    seq, len, K, S, positions, strands, 10000);
+
+#ifdef __AVX2__
+// AVX2 (~1900 MB/s, 16-bit hash approximation)
+size_t n = csyncmer_simd_positions(seq, len, K, S, positions, strands, 10000);
 #else
-// Scalar rescan (~400 MB/s, exact 32-bit hashes)
-size_t count = csyncmer_rescan_32_count(seq, len, K, S, NULL);
+// Scalar (~300 MB/s, exact 32-bit hashes)
+size_t n = csyncmer_exact_positions(seq, len, K, S, positions, strands, 10000);
 #endif
 
-// Streaming iterator: scalar, portable, exact 64-bit hashes (~400 MB/s)
-CsyncmerIterator64* iter = csyncmer_iterator_create_64(seq, len, K, S);
+// Streaming iterator: scalar, portable, exact 64-bit hashes (~285 MB/s)
+CsyncmerIterator* iter = csyncmer_iterator_create(seq, len, K, S);
 size_t pos;
-while (csyncmer_iterator_next_64(iter, &pos)) {
+int strand;
+while (csyncmer_iterator_next(iter, &pos, &strand)) {
     // process syncmer at seq[pos..pos+K)
 }
-csyncmer_iterator_destroy_64(iter);
-
-// Canonical iterator: strand-independent, scalar
-CsyncmerIteratorCanonical64* citer = csyncmer_iterator_create_canonical_64(seq, len, K, S);
-int strand;
-while (csyncmer_iterator_next_canonical_64(citer, &pos, &strand)) {
-    // strand: 0=forward, 1=RC had minimal s-mer
-}
-csyncmer_iterator_destroy_canonical_64(citer);
+csyncmer_iterator_destroy(iter);
 ```
 
 Compile and run the example:
@@ -56,21 +47,14 @@ gcc -std=c11 -o example -march=native example.c
 
 ### API
 
-**Forward-only (single strand):**
-
 | Function | Output | Speed | Notes |
 |----------|--------|-------|-------|
-| `csyncmer_twostack_simd_32_count` | Count | ~4000 MB/s | AVX2, fastest |
-| `csyncmer_twostack_simd_32_positions` | Positions | ~2400 MB/s | AVX2 |
-| `csyncmer_iterator_*_64` | Positions | ~380 MB/s | Scalar, portable, exact |
+| `csyncmer_simd_positions` | Positions + strands | ~1900 MB/s | AVX2 |
+| `csyncmer_simd_count` | Count | ~3100 MB/s | AVX2, fastest |
+| `csyncmer_exact_positions`, `csyncmer_exact_count` | Same | ~300 MB/s | Scalar, portable, exact |
+| `csyncmer_iterator_*` | Positions + strands | ~285 MB/s | Scalar, portable, exact |
 
-**Canonical (strand-independent):**
-
-| Function | Output | Speed | Notes |
-|----------|--------|-------|-------|
-| `csyncmer_twostack_simd_32_canonical_count` | Count | ~3100 MB/s | AVX2 |
-| `csyncmer_twostack_simd_32_canonical_positions` | Positions + strands | ~1900 MB/s | AVX2 |
-| `csyncmer_iterator_*_canonical_64` | Positions + strands | ~285 MB/s | Scalar, portable, exact |
+These are canonical (strand-independent). If all your sequences are on the same strand, add `_singlestrand` to the name: about 1.3x faster, and no strands in the output.
 
 Parameters must satisfy `2 <= s < k` and `length >= k`; `s == 1` is rejected because a 1-base s-mer
 degenerates the rolling-hash delay ring.
@@ -80,22 +64,23 @@ degenerates the rolling-hash delay ring.
 
 | Function | Output |
 |----------|--------|
-| `csyncmer_segmented_count` / `csyncmer_segmented_canonical_count` | Count |
-| `csyncmer_segmented_positions` | Positions |
-| `csyncmer_segmented_canonical_positions` | Positions + strands |
+| `csyncmer_simd_positions_with_n` | Positions + strands |
+| `csyncmer_simd_count_with_n` | Count |
 
 These split the input at N's and other non-ACGT letters, so no syncmer spans one. Positions refer to the original sequence.
 
-**Accuracy caveat:** the AVX2 functions compare 16-bit hashes, so a few syncmers differ from the exact
-`csyncmer_rescan_32_*` functions: about 0.02% at k=31/s=15, 1.5% at k=1052/s=31. Don't mix the two in
+**Accuracy caveat:** the `simd` functions compare 16-bit hashes, so a few syncmers differ from the
+`exact` functions: about 0.02% at k=31/s=15, 1.5% at k=1052/s=31. Don't mix the two in
 one index. Ties go to the leftmost s-mer, so 0.4% (k=31) to 3% (k=1023) of canonical syncmers differ
 between a sequence and its reverse complement. Avoid s=32, where this reaches 27%.
 
 Speeds measured on chr19 (59 MB), k=31/s=15, best-of-6, Intel Core Ultra 5 135H (4.6 GHz).
 
-The `simd` functions need AVX2 (`-march=native` or `-mavx2`). Without it, use `csyncmer_rescan_32_*` or the iterators.
+The `simd` functions need AVX2 (`-march=native` or `-mavx2`). Without it, use the `exact` functions or the iterators.
 
-On chr19 at k=31/s=15, positions are about 3.5x faster than [simd-minimizers](https://github.com/rust-seq/simd-minimizers) v2.3 (Rust SIMD), forward and canonical.
+The v1.0.0 names (`csyncmer_twostack_simd_32_*`, `csyncmer_rescan_32_*`, ...) still work.
+
+On chr19 at k=31/s=15, `csyncmer_simd_positions` is about 3.5x faster than [simd-minimizers](https://github.com/rust-seq/simd-minimizers) v2.3 (Rust SIMD).
 
 ### Benchmarking
 
@@ -129,11 +114,11 @@ A k-mer is a closed syncmer iff the minimal LEFTMOST s-mer (`2 <= s < k`) it con
 
 ### Architecture
 
-- **Twostack** (`csyncmer_twostack_simd_32_*`): AVX2, whole sequence at once, based on the two-stack sliding minimum of [Groot Koerkamp & Martayan](https://curiouscoding.nl/posts/fast-minimizers/). Runs 16 chunks of the sequence in parallel and tracks only the minimum hash, not its position.
-- **Rescan** (`csyncmer_rescan_32_*`): scalar, whole sequence at once, exact 32-bit hashes. Rescans the window only when its minimum falls out.
-- **Iterator** (`csyncmer_iterator_*_64`): scalar, one syncmer at a time, exact 64-bit hashes. These differ from the 32-bit ones, so it selects different syncmers.
+- **Twostack** (`csyncmer_simd_*`): AVX2, whole sequence at once, based on the two-stack sliding minimum of [Groot Koerkamp & Martayan](https://curiouscoding.nl/posts/fast-minimizers/). Runs 16 chunks of the sequence in parallel and tracks only the minimum hash, not its position.
+- **Rescan** (`csyncmer_exact_*`): scalar, whole sequence at once, exact 32-bit hashes. Rescans the window only when its minimum falls out.
+- **Iterator** (`csyncmer_iterator_*`): scalar, one syncmer at a time, exact 64-bit hashes. These differ from the 32-bit ones, so it selects different syncmers.
 
-**Canonical vs Forward-only**: Canonical implementations use `min(forward_hash, rc_hash)` for strand-independent results. Use canonical when you need consistent syncmer positions regardless of which DNA strand is sequenced.
+**Canonical vs single strand**: Canonical implementations use `min(forward_hash, rc_hash)` for strand-independent results. Use canonical when you need consistent syncmer positions regardless of which DNA strand is sequenced.
 
 ### Project Structure
 

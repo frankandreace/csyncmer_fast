@@ -321,25 +321,26 @@ static inline size_t FUNC_NAME(                                                \
 /* Generate forward and canonical RESCAN internal functions.
    These are internal: used as fallback by twostack SIMD for small inputs
    (num_kmers < 64).
-   Public API: csyncmer_twostack_simd_32_* or csyncmer_iterator_*_64. */
+   Public API: csyncmer_exact_*. */
 CSYNCMER_DEFINE_RESCAN_32(csyncmer_rescan_32_, 0)
 CSYNCMER_DEFINE_RESCAN_32(csyncmer_canonical_rescan_32_, 1)
 
-/* Internal wrappers for the rescan fallback */
+// ============================================================================
+// Scalar API, exact 32-bit hashes
+// ============================================================================
+// In the whole public API, plain names are canonical (strand-independent hash)
+// and *_singlestrand names hash the forward strand only.
 
-static inline size_t csyncmer_rescan_32_count(
+static inline size_t csyncmer_exact_count_singlestrand(
     const char* sequence,
     size_t length,
     size_t K,
-    size_t S,
-    size_t* num_syncmers
+    size_t S
 ) {
-    size_t c = csyncmer_rescan_32_(sequence, length, K, S, NULL, NULL, 0);
-    if (num_syncmers) *num_syncmers = c;
-    return c;
+    return csyncmer_rescan_32_(sequence, length, K, S, NULL, NULL, 0);
 }
 
-static inline size_t csyncmer_rescan_32_positions(
+static inline size_t csyncmer_exact_positions_singlestrand(
     const char* sequence,
     size_t length,
     size_t K,
@@ -350,7 +351,7 @@ static inline size_t csyncmer_rescan_32_positions(
     return csyncmer_rescan_32_(sequence, length, K, S, out_positions, NULL, max_positions);
 }
 
-static inline size_t csyncmer_canonical_rescan_32_count(
+static inline size_t csyncmer_exact_count(
     const char* sequence,
     size_t length,
     size_t K,
@@ -359,7 +360,7 @@ static inline size_t csyncmer_canonical_rescan_32_count(
     return csyncmer_canonical_rescan_32_(sequence, length, K, S, NULL, NULL, 0);
 }
 
-static inline size_t csyncmer_canonical_rescan_32_positions(
+static inline size_t csyncmer_exact_positions(
     const char* sequence,
     size_t length,
     size_t K,
@@ -491,7 +492,7 @@ static inline void csyncmer_ensure_tables_initialized(void) {
 // ============================================================================
 
 // Optimized iterator state - shared lookup tables, local variable caching
-typedef struct CsyncmerIterator64 {
+typedef struct CsyncmerIteratorSinglestrand {
     const uint8_t* seq;
     uint64_t* hash_buffer;
     uint64_t hash;
@@ -504,11 +505,11 @@ typedef struct CsyncmerIterator64 {
     size_t S;
     size_t buf_mask;
     uint64_t f_rot[4];  // Small rotation table (fits in cache line)
-} CsyncmerIterator64;
+} CsyncmerIteratorSinglestrand;
 
 // Create iterator for closed syncmer detection
 // K = total syncmer length, S = smer size (window_size = K - S + 1)
-static inline CsyncmerIterator64* csyncmer_iterator_create_64(
+static inline CsyncmerIteratorSinglestrand* csyncmer_iterator_create_singlestrand(
     const char* sequence,
     size_t length,
     size_t K,
@@ -521,7 +522,7 @@ static inline CsyncmerIterator64* csyncmer_iterator_create_64(
     // Ensure shared lookup tables are initialized
     csyncmer_ensure_tables_initialized();
 
-    CsyncmerIterator64* iter = (CsyncmerIterator64*)malloc(sizeof(CsyncmerIterator64));
+    CsyncmerIteratorSinglestrand* iter = (CsyncmerIteratorSinglestrand*)malloc(sizeof(CsyncmerIteratorSinglestrand));
     if (!iter) return NULL;
 
     iter->seq = (const uint8_t*)sequence;
@@ -581,8 +582,8 @@ static inline CsyncmerIterator64* csyncmer_iterator_create_64(
 }
 
 // Get next syncmer position. Returns 1 if valid, 0 when exhausted.
-static inline int csyncmer_iterator_next_64(
-    CsyncmerIterator64* iter,
+static inline int csyncmer_iterator_next_singlestrand(
+    CsyncmerIteratorSinglestrand* iter,
     size_t* pos
 ) {
     if (!iter) return 0;
@@ -671,7 +672,7 @@ static inline int csyncmer_iterator_next_64(
 }
 
 // Free iterator
-static inline void csyncmer_iterator_destroy_64(CsyncmerIterator64* iter) {
+static inline void csyncmer_iterator_destroy_singlestrand(CsyncmerIteratorSinglestrand* iter) {
     if (iter) {
         if (iter->hash_buffer) {
             free(iter->hash_buffer);
@@ -685,7 +686,7 @@ static inline void csyncmer_iterator_destroy_64(CsyncmerIterator64* iter) {
 // ============================================================================
 
 // Canonical iterator state - computes min(forward, reverse_complement) hash
-typedef struct CsyncmerIteratorCanonical64 {
+typedef struct CsyncmerIterator {
     const uint8_t* seq;
     uint64_t* hash_buffer;     // Stores min(fw, rc) for each s-mer
     uint8_t* strand_buffer;    // Stores strand info: 0=forward, 1=RC
@@ -700,12 +701,12 @@ typedef struct CsyncmerIteratorCanonical64 {
     size_t buf_mask;
     uint64_t f_rot[4];         // Forward rotation table: F[base] << ((S-1)*7)
     uint64_t c_rot[4];         // RC rotation table: RC[base] << ((S-1)*7)
-} CsyncmerIteratorCanonical64;
+} CsyncmerIterator;
 
 // Create canonical iterator for strand-independent syncmer detection
 // K = total syncmer length, S = smer size (window_size = K - S + 1)
 // Returns NULL on invalid input or allocation failure
-static inline CsyncmerIteratorCanonical64* csyncmer_iterator_create_canonical_64(
+static inline CsyncmerIterator* csyncmer_iterator_create(
     const char* sequence,
     size_t length,
     size_t K,
@@ -718,7 +719,7 @@ static inline CsyncmerIteratorCanonical64* csyncmer_iterator_create_canonical_64
     // Ensure shared lookup tables are initialized
     csyncmer_ensure_tables_initialized();
 
-    CsyncmerIteratorCanonical64* iter = (CsyncmerIteratorCanonical64*)malloc(sizeof(CsyncmerIteratorCanonical64));
+    CsyncmerIterator* iter = (CsyncmerIterator*)malloc(sizeof(CsyncmerIterator));
     if (!iter) return NULL;
 
     iter->seq = (const uint8_t*)sequence;
@@ -825,8 +826,8 @@ static inline CsyncmerIteratorCanonical64* csyncmer_iterator_create_canonical_64
 // Get next syncmer position and strand. Returns 1 if valid, 0 when exhausted.
 // pos: output for syncmer position in sequence
 // strand: output for which strand had minimal s-mer (0=forward, 1=RC)
-static inline int csyncmer_iterator_next_canonical_64(
-    CsyncmerIteratorCanonical64* iter,
+static inline int csyncmer_iterator_next(
+    CsyncmerIterator* iter,
     size_t* pos,
     int* strand
 ) {
@@ -944,7 +945,7 @@ static inline int csyncmer_iterator_next_canonical_64(
 }
 
 // Free canonical iterator
-static inline void csyncmer_iterator_destroy_canonical_64(CsyncmerIteratorCanonical64* iter) {
+static inline void csyncmer_iterator_destroy(CsyncmerIterator* iter) {
     if (iter) {
         free(iter->hash_buffer);
         free(iter->strand_buffer);
@@ -1379,9 +1380,9 @@ static inline __attribute__((always_inline)) size_t csyncmer_twostack_simd_32_(
     return total;
 }
 
-/* Public API wrappers preserving existing signatures */
+/* Public API */
 
-static inline size_t csyncmer_twostack_simd_32_count(
+static inline size_t csyncmer_simd_count_singlestrand(
     const char* sequence,
     size_t length,
     size_t K,
@@ -1391,7 +1392,7 @@ static inline size_t csyncmer_twostack_simd_32_count(
                                              NULL, NULL, 0, 0, 0);
 }
 
-static inline size_t csyncmer_twostack_simd_32_positions(
+static inline size_t csyncmer_simd_positions_singlestrand(
     const char* sequence,
     size_t length,
     size_t K,
@@ -1404,7 +1405,7 @@ static inline size_t csyncmer_twostack_simd_32_positions(
                                                  max_positions, 0, 1);
 }
 
-static inline size_t csyncmer_twostack_simd_32_canonical_count(
+static inline size_t csyncmer_simd_count(
     const char* sequence,
     size_t length,
     size_t K,
@@ -1414,7 +1415,7 @@ static inline size_t csyncmer_twostack_simd_32_canonical_count(
                                                        NULL, NULL, 0, 1, 0);
 }
 
-static inline size_t csyncmer_twostack_simd_32_canonical_positions(
+static inline size_t csyncmer_simd_positions(
     const char* sequence,
     size_t length,
     size_t K,
@@ -1448,39 +1449,39 @@ static inline size_t csyncmer_twostack_simd_32_canonical_positions(
 // ============================================================================
 #ifndef __AVX2__
 
-static inline size_t csyncmer_twostack_simd_32_count(
+static inline size_t csyncmer_simd_count_singlestrand(
     const char* sequence, size_t length, size_t K, size_t S
 ) {
     (void)sequence; (void)length; (void)K; (void)S;
-    fprintf(stderr, "csyncmer_twostack_simd_32_count requires AVX2 (-march=native or -mavx2)\n");
+    fprintf(stderr, "csyncmer_simd_count_singlestrand requires AVX2 (-march=native or -mavx2)\n");
     exit(1);
 }
 
-static inline size_t csyncmer_twostack_simd_32_positions(
+static inline size_t csyncmer_simd_positions_singlestrand(
     const char* sequence, size_t length, size_t K, size_t S,
     uint32_t* out_positions, size_t max_positions
 ) {
     (void)sequence; (void)length; (void)K; (void)S;
     (void)out_positions; (void)max_positions;
-    fprintf(stderr, "csyncmer_twostack_simd_32_positions requires AVX2 (-march=native or -mavx2)\n");
+    fprintf(stderr, "csyncmer_simd_positions_singlestrand requires AVX2 (-march=native or -mavx2)\n");
     exit(1);
 }
 
-static inline size_t csyncmer_twostack_simd_32_canonical_count(
+static inline size_t csyncmer_simd_count(
     const char* sequence, size_t length, size_t K, size_t S
 ) {
     (void)sequence; (void)length; (void)K; (void)S;
-    fprintf(stderr, "csyncmer_twostack_simd_32_canonical_count requires AVX2 (-march=native or -mavx2)\n");
+    fprintf(stderr, "csyncmer_simd_count requires AVX2 (-march=native or -mavx2)\n");
     exit(1);
 }
 
-static inline size_t csyncmer_twostack_simd_32_canonical_positions(
+static inline size_t csyncmer_simd_positions(
     const char* sequence, size_t length, size_t K, size_t S,
     uint32_t* out_positions, uint8_t* out_strands, size_t max_positions
 ) {
     (void)sequence; (void)length; (void)K; (void)S;
     (void)out_positions; (void)out_strands; (void)max_positions;
-    fprintf(stderr, "csyncmer_twostack_simd_32_canonical_positions requires AVX2 (-march=native or -mavx2)\n");
+    fprintf(stderr, "csyncmer_simd_positions requires AVX2 (-march=native or -mavx2)\n");
     exit(1);
 }
 
@@ -1593,16 +1594,16 @@ static inline size_t WRAPPER(                                                  \
     return total;                                                              \
 }
 
-CSYNCMER_DEFINE_SEGMENTED_COUNT(csyncmer_segmented_count,
-                                csyncmer_twostack_simd_32_count)
-CSYNCMER_DEFINE_SEGMENTED_COUNT(csyncmer_segmented_canonical_count,
-                                csyncmer_twostack_simd_32_canonical_count)
-CSYNCMER_DEFINE_SEGMENTED_POSITIONS(csyncmer_segmented_positions,
-                                    csyncmer_twostack_simd_32_positions,
-                                    csyncmer_twostack_simd_32_count)
+CSYNCMER_DEFINE_SEGMENTED_COUNT(csyncmer_simd_count_with_n_singlestrand,
+                                csyncmer_simd_count_singlestrand)
+CSYNCMER_DEFINE_SEGMENTED_COUNT(csyncmer_simd_count_with_n,
+                                csyncmer_simd_count)
+CSYNCMER_DEFINE_SEGMENTED_POSITIONS(csyncmer_simd_positions_with_n_singlestrand,
+                                    csyncmer_simd_positions_singlestrand,
+                                    csyncmer_simd_count_singlestrand)
 
 // Canonical positions also emit a strand byte per syncmer.
-static inline size_t csyncmer_segmented_canonical_positions(
+static inline size_t csyncmer_simd_positions_with_n(
     const char* sequence, size_t length, size_t K, size_t S,
     uint32_t* out_positions, uint8_t* out_strands, size_t max_positions
 ) {
@@ -1612,13 +1613,13 @@ static inline size_t csyncmer_segmented_canonical_positions(
         size_t seg_len = end - beg;
         if (seg_len < K) continue;
         size_t room = max_positions - total;
-        size_t n = csyncmer_twostack_simd_32_canonical_positions(
+        size_t n = csyncmer_simd_positions(
             sequence + beg, seg_len, K, S, out_positions + total,
             out_strands ? out_strands + total : NULL, room);
         if (n == 0 && room < seg_len - K + 1) {
             /* See CSYNCMER_DEFINE_SEGMENTED_POSITIONS: distinguish an empty
                segment from an output-buffer overflow. */
-            if (csyncmer_twostack_simd_32_canonical_count(
+            if (csyncmer_simd_count(
                     sequence + beg, seg_len, K, S) > 0) return 0;
         }
         for (size_t i = 0; i < n; i++)
@@ -1626,6 +1627,114 @@ static inline size_t csyncmer_segmented_canonical_positions(
         total += n;
     }
     return total;
+}
+
+// ============================================================================
+// Deprecated names (v1.0.0), same behaviour as before
+// ============================================================================
+// Mind the naming: here the plain names are the single-strand ones.
+
+typedef CsyncmerIteratorSinglestrand CsyncmerIterator64;
+typedef CsyncmerIterator CsyncmerIteratorCanonical64;
+
+static inline size_t csyncmer_twostack_simd_32_canonical_positions(
+    const char* sequence, size_t length, size_t K, size_t S, uint32_t* out_positions,
+    uint8_t* out_strands, size_t max_positions
+) {
+    return csyncmer_simd_positions(sequence, length, K, S, out_positions, out_strands, max_positions);
+}
+static inline size_t csyncmer_twostack_simd_32_canonical_count(
+    const char* sequence, size_t length, size_t K, size_t S
+) {
+    return csyncmer_simd_count(sequence, length, K, S);
+}
+static inline size_t csyncmer_twostack_simd_32_positions(
+    const char* sequence, size_t length, size_t K, size_t S,
+    uint32_t* out_positions, size_t max_positions
+) {
+    return csyncmer_simd_positions_singlestrand(sequence, length, K, S, out_positions, max_positions);
+}
+static inline size_t csyncmer_twostack_simd_32_count(
+    const char* sequence, size_t length, size_t K, size_t S
+) {
+    return csyncmer_simd_count_singlestrand(sequence, length, K, S);
+}
+static inline size_t csyncmer_canonical_rescan_32_positions(
+    const char* sequence, size_t length, size_t K, size_t S, uint32_t* out_positions,
+    uint8_t* out_strands, size_t max_positions
+) {
+    return csyncmer_exact_positions(sequence, length, K, S, out_positions, out_strands, max_positions);
+}
+static inline size_t csyncmer_canonical_rescan_32_count(
+    const char* sequence, size_t length, size_t K, size_t S
+) {
+    return csyncmer_exact_count(sequence, length, K, S);
+}
+static inline size_t csyncmer_rescan_32_positions(
+    const char* sequence, size_t length, size_t K, size_t S,
+    uint32_t* out_positions, size_t max_positions
+) {
+    return csyncmer_exact_positions_singlestrand(sequence, length, K, S, out_positions, max_positions);
+}
+static inline size_t csyncmer_rescan_32_count(
+    const char* sequence, size_t length, size_t K, size_t S,
+    size_t* num_syncmers
+) {
+    size_t n = csyncmer_exact_count_singlestrand(sequence, length, K, S);
+    if (num_syncmers) *num_syncmers = n;
+    return n;
+}
+static inline size_t csyncmer_segmented_canonical_positions(
+    const char* sequence, size_t length, size_t K, size_t S, uint32_t* out_positions,
+    uint8_t* out_strands, size_t max_positions
+) {
+    return csyncmer_simd_positions_with_n(sequence, length, K, S, out_positions, out_strands, max_positions);
+}
+static inline size_t csyncmer_segmented_canonical_count(
+    const char* sequence, size_t length, size_t K, size_t S
+) {
+    return csyncmer_simd_count_with_n(sequence, length, K, S);
+}
+static inline size_t csyncmer_segmented_positions(
+    const char* sequence, size_t length, size_t K, size_t S,
+    uint32_t* out_positions, size_t max_positions
+) {
+    return csyncmer_simd_positions_with_n_singlestrand(sequence, length, K, S, out_positions, max_positions);
+}
+static inline size_t csyncmer_segmented_count(
+    const char* sequence, size_t length, size_t K, size_t S
+) {
+    return csyncmer_simd_count_with_n_singlestrand(sequence, length, K, S);
+}
+static inline CsyncmerIterator* csyncmer_iterator_create_canonical_64(
+    const char* sequence, size_t length, size_t K, size_t S
+) {
+    return csyncmer_iterator_create(sequence, length, K, S);
+}
+static inline int csyncmer_iterator_next_canonical_64(
+    CsyncmerIterator* iter, size_t* out_position, int* out_strand
+) {
+    return csyncmer_iterator_next(iter, out_position, out_strand);
+}
+static inline void csyncmer_iterator_destroy_canonical_64(
+    CsyncmerIterator* iter
+) {
+    csyncmer_iterator_destroy(iter);
+}
+static inline CsyncmerIteratorSinglestrand* csyncmer_iterator_create_64(
+    const char* sequence, size_t length, size_t K, size_t S
+) {
+    return csyncmer_iterator_create_singlestrand(sequence, length, K, S);
+}
+static inline int csyncmer_iterator_next_64(
+    CsyncmerIteratorSinglestrand* iter, size_t* out_position
+) {
+    return csyncmer_iterator_next_singlestrand(iter, out_position);
+}
+static inline void csyncmer_iterator_destroy_64(
+    CsyncmerIteratorSinglestrand* iter
+) {
+    csyncmer_iterator_destroy_singlestrand(iter);
 }
 
 #ifdef __cplusplus

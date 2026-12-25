@@ -13,11 +13,11 @@ class PySyncmerIterator
 {
 private:
     std::string sequence_storage;
-    CsyncmerIterator64* iterator;
+    CsyncmerIteratorSinglestrand* iterator;
 public:
     PySyncmerIterator(const std::string& sequence, size_t k, size_t s)
         : sequence_storage(sequence),
-          iterator(csyncmer_iterator_create_64(
+          iterator(csyncmer_iterator_create_singlestrand(
               sequence_storage.data(), sequence_storage.size(), k, s)) {
         if (!iterator) {
             throw std::runtime_error(
@@ -28,7 +28,7 @@ public:
 
     ~PySyncmerIterator() {
         if (iterator) {
-            csyncmer_iterator_destroy_64(iterator);
+            csyncmer_iterator_destroy_singlestrand(iterator);
         }
     }
 
@@ -39,7 +39,7 @@ public:
 
     py::int_ next() {
         size_t pos;
-        if (csyncmer_iterator_next_64(iterator, &pos)) {
+        if (csyncmer_iterator_next_singlestrand(iterator, &pos)) {
             return py::int_(pos);
         }
         throw py::stop_iteration();
@@ -48,7 +48,7 @@ public:
     py::array_t<uint64_t> get_all_positions() {
         std::vector<uint64_t> positions;
         size_t pos;
-        while (csyncmer_iterator_next_64(iterator, &pos)) {
+        while (csyncmer_iterator_next_singlestrand(iterator, &pos)) {
             positions.push_back(static_cast<uint64_t>(pos));
         }
         py::array_t<uint64_t> arr(positions.size());
@@ -63,11 +63,11 @@ class PyCanonicalSyncmerIterator
 {
 private:
     std::string sequence_storage;
-    CsyncmerIteratorCanonical64* iterator;
+    CsyncmerIterator* iterator;
 public:
     PyCanonicalSyncmerIterator(const std::string& sequence, size_t k, size_t s)
         : sequence_storage(sequence),
-          iterator(csyncmer_iterator_create_canonical_64(
+          iterator(csyncmer_iterator_create(
               sequence_storage.data(), sequence_storage.size(), k, s)) {
         if (!iterator) {
             throw std::runtime_error(
@@ -78,7 +78,7 @@ public:
 
     ~PyCanonicalSyncmerIterator() {
         if (iterator) {
-            csyncmer_iterator_destroy_canonical_64(iterator);
+            csyncmer_iterator_destroy(iterator);
         }
     }
 
@@ -90,7 +90,7 @@ public:
     py::tuple next() {
         size_t pos;
         int strand;
-        if (csyncmer_iterator_next_canonical_64(iterator, &pos, &strand)) {
+        if (csyncmer_iterator_next(iterator, &pos, &strand)) {
             return py::make_tuple(pos, strand);
         }
         throw py::stop_iteration();
@@ -101,7 +101,7 @@ public:
         std::vector<uint8_t> strands;
         size_t pos;
         int strand;
-        while (csyncmer_iterator_next_canonical_64(iterator, &pos, &strand)) {
+        while (csyncmer_iterator_next(iterator, &pos, &strand)) {
             positions.push_back(static_cast<uint64_t>(pos));
             strands.push_back(static_cast<uint8_t>(strand));
         }
@@ -117,11 +117,11 @@ public:
 
 // Module-level count functions wrapping SIMD
 static size_t count_syncmers(const std::string& sequence, size_t k, size_t s) {
-    return csyncmer_twostack_simd_32_count(sequence.data(), sequence.size(), k, s);
+    return csyncmer_simd_count_singlestrand(sequence.data(), sequence.size(), k, s);
 }
 
 static size_t count_syncmers_canonical(const std::string& sequence, size_t k, size_t s) {
-    return csyncmer_twostack_simd_32_canonical_count(sequence.data(), sequence.size(), k, s);
+    return csyncmer_simd_count(sequence.data(), sequence.size(), k, s);
 }
 
 PYBIND11_MODULE(_bindings, m) {

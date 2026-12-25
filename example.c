@@ -19,39 +19,34 @@ int main() {
     size_t max_positions = len - K + 1;
     uint32_t* positions = (uint32_t*)malloc(max_positions * sizeof(uint32_t));
 
-    // 1. AVX2 SIMD twostack (~1400 MB/s, requires -mavx2 or -march=native)
+    uint8_t* strands = (uint8_t*)malloc(max_positions);
+
+    // 1. AVX2 (requires -mavx2 or -march=native, compares 16-bit hashes)
 #ifdef __AVX2__
-    size_t count1 = csyncmer_twostack_simd_32_count(seq, len, K, S);
-    printf("TWOSTACK count:     %zu syncmers (AVX2 SIMD)\n", count1);
-
-    size_t count2 = csyncmer_twostack_simd_32_positions(seq, len, K, S, positions, max_positions);
-    printf("TWOSTACK positions: %zu syncmers\n", count2);
-    if (count2 > 0)
-        printf("  First 3 positions: %u, %u, %u\n", positions[0], positions[1], positions[2]);
+    size_t n = csyncmer_simd_positions(seq, len, K, S, positions, strands, max_positions);
+    printf("AVX2:            %zu syncmers\n", n);
 #else
-    // 2. Scalar rescan (~400 MB/s, portable, exact 32-bit hashes)
-    size_t count1 = csyncmer_rescan_32_count(seq, len, K, S, NULL);
-    printf("RESCAN count:       %zu syncmers (scalar)\n", count1);
-
-    size_t count2 = csyncmer_rescan_32_positions(seq, len, K, S, positions, max_positions);
-    printf("RESCAN positions:   %zu syncmers\n", count2);
-    if (count2 > 0)
-        printf("  First 3 positions: %u, %u, %u\n", positions[0], positions[1], positions[2]);
+    // 2. Scalar (portable, exact 32-bit hashes)
+    size_t n = csyncmer_exact_positions(seq, len, K, S, positions, strands, max_positions);
+    printf("Scalar:          %zu syncmers\n", n);
 #endif
+    for (size_t i = 0; i < n && i < 3; i++)
+        printf("  position %u, strand %c\n", positions[i], strands[i] ? '-' : '+');
 
-    // 3. Streaming iterator (scalar, portable, exact 64-bit hashes, ~350 MB/s)
-    CsyncmerIterator64* iter = csyncmer_iterator_create_64(seq, len, K, S);
-    size_t count3 = 0;
-    size_t pos;
-    while (csyncmer_iterator_next_64(iter, &pos)) {
-        count3++;
+    // 3. Streaming iterator (scalar, portable, exact 64-bit hashes)
+    CsyncmerIterator* iter = csyncmer_iterator_create(seq, len, K, S);
+    size_t count = 0, pos;
+    int strand;
+    while (csyncmer_iterator_next(iter, &pos, &strand)) {
+        count++;
     }
-    csyncmer_iterator_destroy_64(iter);
-    printf("Iterator 64-bit:    %zu syncmers (scalar, portable, exact)\n", count3);
+    csyncmer_iterator_destroy(iter);
+    printf("Iterator 64-bit: %zu syncmers\n", count);
 
     printf("\nNotes:\n");
     printf("- 32-bit and 64-bit counts may differ due to different hash tie-breaking\n");
 
     free(positions);
+    free(strands);
     return 0;
 }

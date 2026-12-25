@@ -50,7 +50,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Usage: %s [-k 31] [-w 1022] [-single] [-twopass] [-hashonly] [-b bucket_shift] input.fastq\n", argv[0]);
         fprintf(stderr, "  -single    Use single-sequence API instead of multi (8-lane SIMD)\n");
         fprintf(stderr, "  -twopass   Use two-pass multi-8 (separate hash + twostack passes)\n");
-        fprintf(stderr, "  -rescan    Use scalar rescan per read (csyncmer_rescan_32_positions)\n");
+        fprintf(stderr, "  -rescan    Use scalar rescan per read (csyncmer_exact_positions_singlestrand)\n");
         fprintf(stderr, "  -seqhash   Use Durbin's seqhash syncmer iterator per read\n");
         fprintf(stderr, "  -hashonly  Benchmark hash pass only (no twostack)\n");
         fprintf(stderr, "  -b N       Bucket shift for length grouping (default 11 = 2048bp)\n");
@@ -167,7 +167,7 @@ int main(int argc, char **argv) {
         double t0 = now();
 
         for (size_t i = 0; i < nseqs; i++) {
-            size_t count = csyncmer_canonical_rescan_32_positions(
+            size_t count = csyncmer_exact_positions(
                 seqs[i], lens[i], (size_t)K, (size_t)S,
                 pos_buf, strand_buf, max_per_read);
             total_syncmers += count;
@@ -185,7 +185,7 @@ int main(int argc, char **argv) {
         double t0 = now();
 
         for (size_t i = 0; i < nseqs; i++) {
-            size_t count = csyncmer_twostack_simd_32_canonical_positions(
+            size_t count = csyncmer_simd_positions(
                 seqs[i], lens[i], (size_t)K, (size_t)S,
                 pos_buf, strand_buf, max_per_read);
             total_syncmers += count;

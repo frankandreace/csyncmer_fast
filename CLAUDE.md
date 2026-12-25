@@ -67,7 +67,7 @@ CSYNCMER_SIMD_RC32_ROTR7[8] // Pre-computed rotr7(RC[base])
 
 ## Performance Notes
 
-- 16-bit truncation: syncmers added or missed vs `csyncmer_rescan_32_*` grow with the
+- 16-bit truncation: syncmers added or missed vs `csyncmer_exact_*` grow with the
   window. chr19 canonical: ~0.02% at K=31/S=15, ~1.5% at K=1052/S=31. Net counts nearly
   cancel (~0.00004%), so never use a count difference as the error rate.
 - Leftmost tie-breaking is not strand-symmetric: forward vs reverse complement differ
@@ -102,7 +102,7 @@ pass uses the positionless test; the other two multi-read modes still track posi
 
 ### Benchmarking Pitfall: Dead Code Elimination
 
-When the return value of `csyncmer_twostack_simd_32_count` is discarded, GCC `-O3` creates a stripped `.isra` clone that eliminates the entire TWOSTACK algorithm (0 AVX2 instructions vs 153 in the real function). This produces bogus speeds of 1200-1500 MB/s. Always use `volatile` or otherwise consume the result when benchmarking.
+When the return value of `csyncmer_simd_count_singlestrand` is discarded, GCC `-O3` creates a stripped `.isra` clone that eliminates the entire TWOSTACK algorithm (0 AVX2 instructions vs 153 in the real function). This produces bogus speeds of 1200-1500 MB/s. Always use `volatile` or otherwise consume the result when benchmarking.
 
 ## Canonical Hash: min(fw,rc) vs sum (simd-minimizers)
 
@@ -126,6 +126,10 @@ for K=21/S=11 on chr19). Neither is "wrong"; they define canonicality differentl
   always called with constant flags, so each public wrapper gets its own specialised copy.
 
 All public API functions are thin inline wrappers calling the macro-generated internals.
+
+Public names: plain = canonical, `_singlestrand` = forward only, `_with_n` = splits at
+non-ACGT. `csyncmer_simd_*` is AVX2/16-bit, `csyncmer_exact_*` is scalar/32-bit. The v1.0.0
+names are wrappers at the end of the header; there the plain names mean single strand.
 
 ## CI / Docker
 

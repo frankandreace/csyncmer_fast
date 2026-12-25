@@ -6,7 +6,7 @@
 #SBATCH -t 24:00:00
 #SBATCH -o /pasteur/appa/scratch/rchikhi/hprc_v2/reads/logs/dl_%j.out
 # Re-fetch the 10 HPRC Release 2 DeepConsensus files behind Fig 1(c) / syng.tsv
-# and decompress them to the .fastq names syng_benchmark.sh expects.
+# and decompress them to the .fastq names syng10_pr5_perf.slurm expects.
 # URLs resolved from human-pangenomics/hprc_intermediate_assembly
 #   data_tables/sequencing_data/data_hifi_release2_v1.0.index.csv
 set -uo pipefail

@@ -75,7 +75,7 @@ Output lines tagged `[[HASHING ...]]` are pure hashing speed (no syncmer logic).
 ## Reproducing the paper figure
 
 Collects the throughput panels of Figure 1 -- CHM13v2.0 (k=31 s=15) and HiFi
-reads (k=1052 s=31) -- and regenerates the plot:
+reads (k=1023 s=31) -- and regenerates the plot:
 
 ```bash
 ../paper/run_benchmarks.sh > data.tsv

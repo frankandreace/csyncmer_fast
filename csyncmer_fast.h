@@ -958,8 +958,7 @@ static inline void csyncmer_iterator_destroy_canonical_64(CsyncmerIteratorCanoni
 // Uses techniques from simd-minimizers:
 // - 2-bit DNA packing (4 bases/byte)
 // - SIMD table lookup for parallel hash computation
-// - SIMD gather for loading all 8 chunks simultaneously
-// - Split 32-bit hash/position buffers for exact correctness
+// - SIMD gather for loading all chunks simultaneously
 // ============================================================================
 
 // 2-bit pack table: A=0, C=1, T=2, G=3
@@ -987,24 +986,14 @@ static inline uint8_t csyncmer_pack_base(char c) {
     return table[(uint8_t)c];
 }
 
-#ifdef __BMI2__
-// Pack 8 ASCII chars to 2 bytes using BMI2 PEXT
-// Extracts bits 1-2 from each byte: A=0, C=1, T=2, G=3
-static inline uint16_t csyncmer_pack_8_pext(const uint8_t* ascii) {
-    uint64_t chars;
-    memcpy(&chars, ascii, 8);
-    return (uint16_t)_pext_u64(chars, 0x0606060606060606ULL);
-}
-#endif
-
-// SIMD hash table (8 elements for permutevar8x32, duplicated)
+// SIMD hash table (4 elements, repeated in both 128-bit halves)
 // Using lower 32 bits of 64-bit ntHash constants
 alignas(32) static const uint32_t CSYNCMER_SIMD_F32[8] = {
     0x95c60474,  // A (from 0x3c8bfbb395c60474)
     0x62a02b4c,  // C (from 0x3193c18562a02b4c)
     0x82572324,  // T (from 0x2032ed0082572324)
     0x4be24456,  // G (from 0x295549f54be24456)
-    0x95c60474,  // A (duplicate for permutevar)
+    0x95c60474,  // A (repeated)
     0x62a02b4c,  // C
     0x82572324,  // T
     0x4be24456   // G
@@ -1017,7 +1006,7 @@ alignas(32) static const uint32_t CSYNCMER_SIMD_RC32[8] = {
     0x4be24456,  // RC[C] (idx 1) = F[G] = F[3]
     0x95c60474,  // RC[T] (idx 2) = F[A] = F[0]
     0x62a02b4c,  // RC[G] (idx 3) = F[C] = F[1]
-    0x82572324,  // RC[A] (duplicate for permutevar)
+    0x82572324,  // RC[A] (repeated)
     0x4be24456,  // RC[C]
     0x95c60474,  // RC[T]
     0x62a02b4c   // RC[G]
@@ -1031,15 +1020,17 @@ alignas(32) static const uint32_t CSYNCMER_SIMD_RC32_ROTR7[8] = {
     0xac97c488,  // rotr7(RC[C]) = rotr7(0x4be24456)
     0xe92b8c08,  // rotr7(RC[T]) = rotr7(0x95c60474)
     0x98c54056,  // rotr7(RC[G]) = rotr7(0x62a02b4c)
-    0x4904ae46,  // duplicate for permutevar
+    0x4904ae46,  // repeated
     0xac97c488,
     0xe92b8c08,
     0x98c54056
 };
 
-// SIMD table lookup using permutevar8x32
+// SIMD table lookup. Only the low 2 bits of each index are used, so the caller
+// need not mask them. In-lane permute: the table must be repeated in both halves.
 static inline __m256i csyncmer_simd_lookup(__m256i table, __m256i indices) {
-    return _mm256_permutevar8x32_epi32(table, indices);
+    return _mm256_castps_si256(
+        _mm256_permutevar_ps(_mm256_castsi256_ps(table), indices));
 }
 
 // SIMD rotate left by 7 bits (32-bit elements)
@@ -1052,720 +1043,340 @@ static inline __m256i csyncmer_simd_rotr7(__m256i x) {
     return _mm256_or_si256(_mm256_srli_epi32(x, 7), _mm256_slli_epi32(x, 25));
 }
 
-// Pack sequence to 2-bit representation (4 bases per byte)
+// 0xFF for each byte that is one of ACGTacgt, else 0. The low nibble selects the
+// only (lowercased) letter that the byte may be.
+static inline __m256i csyncmer_simd_acgt_mask(__m256i chars) {
+    const __m256i letters = _mm256_setr_epi8(
+        0, 'a', 0, 'c', 't', 0, 0, 'g', 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 'a', 0, 'c', 't', 0, 0, 'g', 0, 0, 0, 0, 0, 0, 0, 0);
+    return _mm256_cmpeq_epi8(_mm256_shuffle_epi8(letters, chars),
+                             _mm256_or_si256(chars, _mm256_set1_epi8(0x20)));
+}
+
+// Pack 32 ASCII bases into 8 bytes, 4 bases per byte, first base in the low bits.
+// The base code is bits 1-2 of the ASCII byte: A=0, C=1, T=2, G=3.
+static inline void csyncmer_pack_32(__m256i chars, uint8_t* out) {
+#ifndef __BMI2__
+    // Builds without BMI2 have always mapped non-ACGT to A here, and builds with
+    // it to whatever bits 1-2 say. Keep both.
+    chars = _mm256_and_si256(chars, csyncmer_simd_acgt_mask(chars));
+#endif
+    __m256i codes = _mm256_and_si256(_mm256_srli_epi16(chars, 1), _mm256_set1_epi8(3));
+    __m256i nibbles = _mm256_maddubs_epi16(codes, _mm256_set1_epi16(0x0401));
+    __m256i bytes = _mm256_madd_epi16(nibbles, _mm256_set1_epi32(0x00100001));
+    __m128i packed = _mm_packs_epi32(_mm256_castsi256_si128(bytes),
+                                     _mm256_extracti128_si256(bytes, 1));
+    _mm_storel_epi64((__m128i*)out, _mm_packus_epi16(packed, packed));
+}
+
+// Pack sequence to 2-bit representation. `out` must be zeroed (the last bases are
+// OR-ed in) and have 8 bytes to spare.
 static inline void csyncmer_pack_seq_2bit(
     const char* seq,
     size_t len,
     uint8_t* out
 ) {
-#ifdef __BMI2__
-    // Fast path: batch 4 PEXT calls into one 8-byte write (32 chars → 8 bytes)
     size_t i = 0;
-    size_t byte_idx = 0;
-    const uint8_t* useq = (const uint8_t*)seq;
-
-    for (; i + 32 <= len; i += 32, byte_idx += 8) {
-        uint64_t p0 = csyncmer_pack_8_pext(useq + i);
-        uint64_t p1 = csyncmer_pack_8_pext(useq + i + 8);
-        uint64_t p2 = csyncmer_pack_8_pext(useq + i + 16);
-        uint64_t p3 = csyncmer_pack_8_pext(useq + i + 24);
-        uint64_t combined = p0 | (p1 << 16) | (p2 << 32) | (p3 << 48);
-        memcpy(out + byte_idx, &combined, 8);
-    }
-
-    // Remainder: 8 chars (2 bytes) at a time
-    for (; i + 8 <= len; i += 8, byte_idx += 2) {
-        uint16_t packed = csyncmer_pack_8_pext(useq + i);
-        memcpy(out + byte_idx, &packed, 2);
-    }
-
-    // Remainder (0-7 chars)
-    for (; i < len; i++) {
-        size_t bidx = i / 4;
-        size_t bit_offset = (i % 4) * 2;
-        out[bidx] |= (csyncmer_pack_base(seq[i]) << bit_offset);
-    }
-#else
-    // Scalar fallback
-    for (size_t i = 0; i < len; i++) {
-        size_t byte_idx = i / 4;
-        size_t bit_offset = (i % 4) * 2;
-        out[byte_idx] |= (csyncmer_pack_base(seq[i]) << bit_offset);
-    }
-#endif
+    for (; i + 32 <= len; i += 32)
+        csyncmer_pack_32(_mm256_loadu_si256((const __m256i*)(seq + i)), out + i / 4);
+    for (; i + 8 <= len; i += 8)
+        csyncmer_pack_32(_mm256_setr_m128i(
+            _mm_loadl_epi64((const __m128i*)(seq + i)), _mm_setzero_si128()), out + i / 4);
+    for (; i < len; i++)
+        out[i / 4] |= (uint8_t)(csyncmer_pack_base(seq[i]) << ((i % 4) * 2));
 }
 
-// 8x8 matrix transpose for batch output collection (non-canonical positions)
-static inline void csyncmer_transpose_8x8(__m256i m[8], __m256i t[8]) {
-    __m256 r0 = _mm256_unpacklo_ps(_mm256_castsi256_ps(m[0]), _mm256_castsi256_ps(m[1]));
-    __m256 r1 = _mm256_unpackhi_ps(_mm256_castsi256_ps(m[0]), _mm256_castsi256_ps(m[1]));
-    __m256 r2 = _mm256_unpacklo_ps(_mm256_castsi256_ps(m[2]), _mm256_castsi256_ps(m[3]));
-    __m256 r3 = _mm256_unpackhi_ps(_mm256_castsi256_ps(m[2]), _mm256_castsi256_ps(m[3]));
-    __m256 r4 = _mm256_unpacklo_ps(_mm256_castsi256_ps(m[4]), _mm256_castsi256_ps(m[5]));
-    __m256 r5 = _mm256_unpackhi_ps(_mm256_castsi256_ps(m[4]), _mm256_castsi256_ps(m[5]));
-    __m256 r6 = _mm256_unpacklo_ps(_mm256_castsi256_ps(m[6]), _mm256_castsi256_ps(m[7]));
-    __m256 r7 = _mm256_unpackhi_ps(_mm256_castsi256_ps(m[6]), _mm256_castsi256_ps(m[7]));
-
-    __m256 s0 = _mm256_shuffle_ps(r0, r2, 0x44);
-    __m256 s1 = _mm256_shuffle_ps(r0, r2, 0xEE);
-    __m256 s2 = _mm256_shuffle_ps(r1, r3, 0x44);
-    __m256 s3 = _mm256_shuffle_ps(r1, r3, 0xEE);
-    __m256 s4 = _mm256_shuffle_ps(r4, r6, 0x44);
-    __m256 s5 = _mm256_shuffle_ps(r4, r6, 0xEE);
-    __m256 s6 = _mm256_shuffle_ps(r5, r7, 0x44);
-    __m256 s7 = _mm256_shuffle_ps(r5, r7, 0xEE);
-
-    t[0] = _mm256_castps_si256(_mm256_permute2f128_ps(s0, s4, 0x20));
-    t[1] = _mm256_castps_si256(_mm256_permute2f128_ps(s1, s5, 0x20));
-    t[2] = _mm256_castps_si256(_mm256_permute2f128_ps(s2, s6, 0x20));
-    t[3] = _mm256_castps_si256(_mm256_permute2f128_ps(s3, s7, 0x20));
-    t[4] = _mm256_castps_si256(_mm256_permute2f128_ps(s0, s4, 0x31));
-    t[5] = _mm256_castps_si256(_mm256_permute2f128_ps(s1, s5, 0x31));
-    t[6] = _mm256_castps_si256(_mm256_permute2f128_ps(s2, s6, 0x31));
-    t[7] = _mm256_castps_si256(_mm256_permute2f128_ps(s3, s7, 0x31));
-}
-
-// Pre-computed dedup shuffle table (256 entries for all 8-bit masks)
-// Entry i contains indices to pack non-masked elements to the left
-// Using Lemire's algorithm for branchless filtering
-alignas(32) static const uint32_t CSYNCMER_UNIQSHUF[256][8] = {
-    {0,1,2,3,4,5,6,7}, {1,2,3,4,5,6,7,0}, {0,2,3,4,5,6,7,1}, {2,3,4,5,6,7,0,1},
-    {0,1,3,4,5,6,7,2}, {1,3,4,5,6,7,0,2}, {0,3,4,5,6,7,1,2}, {3,4,5,6,7,0,1,2},
-    {0,1,2,4,5,6,7,3}, {1,2,4,5,6,7,0,3}, {0,2,4,5,6,7,1,3}, {2,4,5,6,7,0,1,3},
-    {0,1,4,5,6,7,2,3}, {1,4,5,6,7,0,2,3}, {0,4,5,6,7,1,2,3}, {4,5,6,7,0,1,2,3},
-    {0,1,2,3,5,6,7,4}, {1,2,3,5,6,7,0,4}, {0,2,3,5,6,7,1,4}, {2,3,5,6,7,0,1,4},
-    {0,1,3,5,6,7,2,4}, {1,3,5,6,7,0,2,4}, {0,3,5,6,7,1,2,4}, {3,5,6,7,0,1,2,4},
-    {0,1,2,5,6,7,3,4}, {1,2,5,6,7,0,3,4}, {0,2,5,6,7,1,3,4}, {2,5,6,7,0,1,3,4},
-    {0,1,5,6,7,2,3,4}, {1,5,6,7,0,2,3,4}, {0,5,6,7,1,2,3,4}, {5,6,7,0,1,2,3,4},
-    {0,1,2,3,4,6,7,5}, {1,2,3,4,6,7,0,5}, {0,2,3,4,6,7,1,5}, {2,3,4,6,7,0,1,5},
-    {0,1,3,4,6,7,2,5}, {1,3,4,6,7,0,2,5}, {0,3,4,6,7,1,2,5}, {3,4,6,7,0,1,2,5},
-    {0,1,2,4,6,7,3,5}, {1,2,4,6,7,0,3,5}, {0,2,4,6,7,1,3,5}, {2,4,6,7,0,1,3,5},
-    {0,1,4,6,7,2,3,5}, {1,4,6,7,0,2,3,5}, {0,4,6,7,1,2,3,5}, {4,6,7,0,1,2,3,5},
-    {0,1,2,3,6,7,4,5}, {1,2,3,6,7,0,4,5}, {0,2,3,6,7,1,4,5}, {2,3,6,7,0,1,4,5},
-    {0,1,3,6,7,2,4,5}, {1,3,6,7,0,2,4,5}, {0,3,6,7,1,2,4,5}, {3,6,7,0,1,2,4,5},
-    {0,1,2,6,7,3,4,5}, {1,2,6,7,0,3,4,5}, {0,2,6,7,1,3,4,5}, {2,6,7,0,1,3,4,5},
-    {0,1,6,7,2,3,4,5}, {1,6,7,0,2,3,4,5}, {0,6,7,1,2,3,4,5}, {6,7,0,1,2,3,4,5},
-    {0,1,2,3,4,5,7,6}, {1,2,3,4,5,7,0,6}, {0,2,3,4,5,7,1,6}, {2,3,4,5,7,0,1,6},
-    {0,1,3,4,5,7,2,6}, {1,3,4,5,7,0,2,6}, {0,3,4,5,7,1,2,6}, {3,4,5,7,0,1,2,6},
-    {0,1,2,4,5,7,3,6}, {1,2,4,5,7,0,3,6}, {0,2,4,5,7,1,3,6}, {2,4,5,7,0,1,3,6},
-    {0,1,4,5,7,2,3,6}, {1,4,5,7,0,2,3,6}, {0,4,5,7,1,2,3,6}, {4,5,7,0,1,2,3,6},
-    {0,1,2,3,5,7,4,6}, {1,2,3,5,7,0,4,6}, {0,2,3,5,7,1,4,6}, {2,3,5,7,0,1,4,6},
-    {0,1,3,5,7,2,4,6}, {1,3,5,7,0,2,4,6}, {0,3,5,7,1,2,4,6}, {3,5,7,0,1,2,4,6},
-    {0,1,2,5,7,3,4,6}, {1,2,5,7,0,3,4,6}, {0,2,5,7,1,3,4,6}, {2,5,7,0,1,3,4,6},
-    {0,1,5,7,2,3,4,6}, {1,5,7,0,2,3,4,6}, {0,5,7,1,2,3,4,6}, {5,7,0,1,2,3,4,6},
-    {0,1,2,3,4,7,5,6}, {1,2,3,4,7,0,5,6}, {0,2,3,4,7,1,5,6}, {2,3,4,7,0,1,5,6},
-    {0,1,3,4,7,2,5,6}, {1,3,4,7,0,2,5,6}, {0,3,4,7,1,2,5,6}, {3,4,7,0,1,2,5,6},
-    {0,1,2,4,7,3,5,6}, {1,2,4,7,0,3,5,6}, {0,2,4,7,1,3,5,6}, {2,4,7,0,1,3,5,6},
-    {0,1,4,7,2,3,5,6}, {1,4,7,0,2,3,5,6}, {0,4,7,1,2,3,5,6}, {4,7,0,1,2,3,5,6},
-    {0,1,2,3,7,4,5,6}, {1,2,3,7,0,4,5,6}, {0,2,3,7,1,4,5,6}, {2,3,7,0,1,4,5,6},
-    {0,1,3,7,2,4,5,6}, {1,3,7,0,2,4,5,6}, {0,3,7,1,2,4,5,6}, {3,7,0,1,2,4,5,6},
-    {0,1,2,7,3,4,5,6}, {1,2,7,0,3,4,5,6}, {0,2,7,1,3,4,5,6}, {2,7,0,1,3,4,5,6},
-    {0,1,7,2,3,4,5,6}, {1,7,0,2,3,4,5,6}, {0,7,1,2,3,4,5,6}, {7,0,1,2,3,4,5,6},
-    {0,1,2,3,4,5,6,7}, {1,2,3,4,5,6,0,7}, {0,2,3,4,5,6,1,7}, {2,3,4,5,6,0,1,7},
-    {0,1,3,4,5,6,2,7}, {1,3,4,5,6,0,2,7}, {0,3,4,5,6,1,2,7}, {3,4,5,6,0,1,2,7},
-    {0,1,2,4,5,6,3,7}, {1,2,4,5,6,0,3,7}, {0,2,4,5,6,1,3,7}, {2,4,5,6,0,1,3,7},
-    {0,1,4,5,6,2,3,7}, {1,4,5,6,0,2,3,7}, {0,4,5,6,1,2,3,7}, {4,5,6,0,1,2,3,7},
-    {0,1,2,3,5,6,4,7}, {1,2,3,5,6,0,4,7}, {0,2,3,5,6,1,4,7}, {2,3,5,6,0,1,4,7},
-    {0,1,3,5,6,2,4,7}, {1,3,5,6,0,2,4,7}, {0,3,5,6,1,2,4,7}, {3,5,6,0,1,2,4,7},
-    {0,1,2,5,6,3,4,7}, {1,2,5,6,0,3,4,7}, {0,2,5,6,1,3,4,7}, {2,5,6,0,1,3,4,7},
-    {0,1,5,6,2,3,4,7}, {1,5,6,0,2,3,4,7}, {0,5,6,1,2,3,4,7}, {5,6,0,1,2,3,4,7},
-    {0,1,2,3,4,6,5,7}, {1,2,3,4,6,0,5,7}, {0,2,3,4,6,1,5,7}, {2,3,4,6,0,1,5,7},
-    {0,1,3,4,6,2,5,7}, {1,3,4,6,0,2,5,7}, {0,3,4,6,1,2,5,7}, {3,4,6,0,1,2,5,7},
-    {0,1,2,4,6,3,5,7}, {1,2,4,6,0,3,5,7}, {0,2,4,6,1,3,5,7}, {2,4,6,0,1,3,5,7},
-    {0,1,4,6,2,3,5,7}, {1,4,6,0,2,3,5,7}, {0,4,6,1,2,3,5,7}, {4,6,0,1,2,3,5,7},
-    {0,1,2,3,6,4,5,7}, {1,2,3,6,0,4,5,7}, {0,2,3,6,1,4,5,7}, {2,3,6,0,1,4,5,7},
-    {0,1,3,6,2,4,5,7}, {1,3,6,0,2,4,5,7}, {0,3,6,1,2,4,5,7}, {3,6,0,1,2,4,5,7},
-    {0,1,2,6,3,4,5,7}, {1,2,6,0,3,4,5,7}, {0,2,6,1,3,4,5,7}, {2,6,0,1,3,4,5,7},
-    {0,1,6,2,3,4,5,7}, {1,6,0,2,3,4,5,7}, {0,6,1,2,3,4,5,7}, {6,0,1,2,3,4,5,7},
-    {0,1,2,3,4,5,6,7}, {1,2,3,4,5,0,6,7}, {0,2,3,4,5,1,6,7}, {2,3,4,5,0,1,6,7},
-    {0,1,3,4,5,2,6,7}, {1,3,4,5,0,2,6,7}, {0,3,4,5,1,2,6,7}, {3,4,5,0,1,2,6,7},
-    {0,1,2,4,5,3,6,7}, {1,2,4,5,0,3,6,7}, {0,2,4,5,1,3,6,7}, {2,4,5,0,1,3,6,7},
-    {0,1,4,5,2,3,6,7}, {1,4,5,0,2,3,6,7}, {0,4,5,1,2,3,6,7}, {4,5,0,1,2,3,6,7},
-    {0,1,2,3,5,4,6,7}, {1,2,3,5,0,4,6,7}, {0,2,3,5,1,4,6,7}, {2,3,5,0,1,4,6,7},
-    {0,1,3,5,2,4,6,7}, {1,3,5,0,2,4,6,7}, {0,3,5,1,2,4,6,7}, {3,5,0,1,2,4,6,7},
-    {0,1,2,5,3,4,6,7}, {1,2,5,0,3,4,6,7}, {0,2,5,1,3,4,6,7}, {2,5,0,1,3,4,6,7},
-    {0,1,5,2,3,4,6,7}, {1,5,0,2,3,4,6,7}, {0,5,1,2,3,4,6,7}, {5,0,1,2,3,4,6,7},
-    {0,1,2,3,4,5,6,7}, {1,2,3,4,0,5,6,7}, {0,2,3,4,1,5,6,7}, {2,3,4,0,1,5,6,7},
-    {0,1,3,4,2,5,6,7}, {1,3,4,0,2,5,6,7}, {0,3,4,1,2,5,6,7}, {3,4,0,1,2,5,6,7},
-    {0,1,2,4,3,5,6,7}, {1,2,4,0,3,5,6,7}, {0,2,4,1,3,5,6,7}, {2,4,0,1,3,5,6,7},
-    {0,1,4,2,3,5,6,7}, {1,4,0,2,3,5,6,7}, {0,4,1,2,3,5,6,7}, {4,0,1,2,3,5,6,7},
-    {0,1,2,3,4,5,6,7}, {1,2,3,0,4,5,6,7}, {0,2,3,1,4,5,6,7}, {2,3,0,1,4,5,6,7},
-    {0,1,3,2,4,5,6,7}, {1,3,0,2,4,5,6,7}, {0,3,1,2,4,5,6,7}, {3,0,1,2,4,5,6,7},
-    {0,1,2,3,4,5,6,7}, {1,2,0,3,4,5,6,7}, {0,2,1,3,4,5,6,7}, {2,0,1,3,4,5,6,7},
-    {0,1,2,3,4,5,6,7}, {1,0,2,3,4,5,6,7}, {0,1,2,3,4,5,6,7}, {0,1,2,3,4,5,6,7},
-};
-
-// Filtered append using dedup shuffle table
-// skip_mask: bit i=1 means skip lane i
-// Returns new write index
-static inline size_t csyncmer_append_filtered(
-    __m256i vals, int skip_mask, uint32_t* out, size_t write_idx
-) {
-    int num = 8 - __builtin_popcount(skip_mask);
-    if (num == 0) return write_idx;
-    __m256i shuf = _mm256_load_si256((__m256i*)CSYNCMER_UNIQSHUF[skip_mask]);
-    __m256i packed = _mm256_permutevar8x32_epi32(vals, shuf);
-    _mm256_storeu_si256((__m256i*)(out + write_idx), packed);
-    return write_idx + num;
-}
-
-// Optimized two-stack with SIMD hash computation (32-bit hash, 8 parallel lanes)
-// Macro-generated for forward/canonical and count/positions variants.
+// ============================================================================
+// Two-stack core: 16 lanes of 16-bit hashes
+// ============================================================================
 //
-// LIMITATIONS:
-// - Uses 16-bit hash packing, causing ~0.00004% discrepancy vs reference when
-//   two s-mer hashes have identical upper 16 bits.
-// - Falls back to scalar RESCAN when window_size > 64 (i.e., K - S + 1 > 64)
-//   or num_kmers < 64. The fallback uses full 32-bit hash resolution, so results
-//   may differ from the SIMD path in the rare case of 16-bit hash collisions.
-//   This is inconsequential for the num_kmers < 64 case (too few s-mers for
-//   collisions), but could in theory matter for the window_size > 64 case on
-//   long sequences.
-// For exact results, use csyncmer_rescan_32_count() or the 64-bit
-// iterator API (csyncmer_iterator_*_64).
+// The sequence is cut into tiles, and each tile into 16 chunks that advance in
+// lockstep, one chunk per 16-bit lane. Only the upper 16 bits of each 32-bit
+// ntHash are compared (so results differ from a full 32-bit comparison in the
+// ~0.00004% of windows where that ties), and ties go to the leftmost s-mer.
+// That makes a k-mer a closed syncmer iff, within its window,
+//     first <= all the others    or    last < all the others
+// which needs no positions, only the sliding minimum of the hashes.
+//
+// Falls back to scalar RESCAN (full 32-bit comparison) when num_kmers < 64.
+//
+// Results are collected as bitmaps, one 16-bit word per lane for every 16
+// iterations (a "row"), and turned into positions once the tile is done.
 
-#define CSYNCMER_DEFINE_TWOSTACK_SIMD_32(FUNC_NAME, CANONICAL, COLLECT_POSITIONS) \
-static inline size_t FUNC_NAME(                                                \
-    const char* sequence,                                                      \
-    size_t length,                                                             \
-    size_t K,                                                                  \
-    size_t S,                                                                  \
-    uint32_t* out_positions,                                                   \
-    uint8_t* out_strands,                                                      \
-    size_t max_positions                                                        \
-) {                                                                            \
-    if (!sequence || length < K || S < 2 || S >= K) return 0;                  \
-    if (COLLECT_POSITIONS && max_positions == 0) return 0;                      \
-                                                                               \
-    size_t window_size = K - S + 1;                                            \
-    size_t num_smers = length - S + 1;                                         \
-    size_t num_kmers = num_smers - window_size + 1;                            \
-                                                                               \
-    /* Fall back to scalar for small inputs */                                 \
-    if (num_kmers < 64) {                                 \
-        if (CANONICAL) {                                                       \
-            if (COLLECT_POSITIONS) {                                           \
-                return csyncmer_canonical_rescan_32_(                           \
-                    sequence, length, K, S, out_positions, out_strands,         \
-                    max_positions);                                             \
-            } else {                                                           \
-                return csyncmer_canonical_rescan_32_(                           \
-                    sequence, length, K, S, NULL, NULL, 0);                    \
-            }                                                                  \
-        } else {                                                               \
-            if (COLLECT_POSITIONS) {                                           \
-                return csyncmer_rescan_32_(                                     \
-                    sequence, length, K, S, out_positions, NULL, max_positions);\
-            } else {                                                           \
-                return csyncmer_rescan_32_(                                     \
-                    sequence, length, K, S, NULL, NULL, 0);                    \
-            }                                                                  \
-        }                                                                      \
-    }                                                                          \
-                                                                               \
-    /* Phase 1: Pack sequence to 2-bit representation */                       \
-    size_t packed_size = (length + 3) / 4 + 32;                                \
-    uint8_t* packed = (uint8_t*)CSYNCMER_ALIGNED_ALLOC(32, packed_size);                \
-    if (!packed) return 0;                                                     \
-    memset(packed, 0, packed_size);                                            \
-    csyncmer_pack_seq_2bit(sequence, length, packed);                          \
-                                                                               \
-    /* Phase 2: Calculate chunk parameters */                                  \
-    size_t chunk_len = (num_kmers + 7) / 8;                                    \
-    chunk_len = ((chunk_len + 3) / 4) * 4;                                     \
-    size_t bytes_per_chunk = chunk_len / 4;                                    \
-    size_t max_iter = chunk_len + window_size - 1 + S - 1;                     \
-                                                                               \
-    alignas(32) uint32_t chunk_starts[8];                                      \
-    alignas(32) uint32_t chunk_ends[8];                                        \
-    for (int i = 0; i < 8; i++) {                                              \
-        chunk_starts[i] = (uint32_t)(i * chunk_len);                           \
-        chunk_ends[i] = (uint32_t)((i + 1) * chunk_len);                      \
-        if (chunk_ends[i] > num_kmers) chunk_ends[i] = (uint32_t)num_kmers;   \
-    }                                                                          \
-                                                                               \
-    /* Thread-local lane buffers (unique per expansion via ##) */              \
-    static CSYNCMER_THREAD_LOCAL uint32_t* ts_pos_bufs_##FUNC_NAME[8];        \
-    static CSYNCMER_THREAD_LOCAL uint8_t* ts_str_bufs_##FUNC_NAME[8];         \
-    static CSYNCMER_THREAD_LOCAL size_t ts_buf_cap_##FUNC_NAME[8];            \
-    static CSYNCMER_THREAD_LOCAL int ts_init_##FUNC_NAME;                     \
-    size_t lane_counts[8] = {0};                                               \
-    size_t max_per_lane = chunk_len + 64;                                      \
-                                                                               \
-    if (COLLECT_POSITIONS) {                                                   \
-        if (!ts_init_##FUNC_NAME) {                                            \
-            memset(ts_pos_bufs_##FUNC_NAME, 0, sizeof(ts_pos_bufs_##FUNC_NAME)); \
-            memset(ts_str_bufs_##FUNC_NAME, 0, sizeof(ts_str_bufs_##FUNC_NAME)); \
-            memset(ts_buf_cap_##FUNC_NAME, 0, sizeof(ts_buf_cap_##FUNC_NAME));\
-            ts_init_##FUNC_NAME = 1;                                           \
-        }                                                                      \
-        for (int i = 0; i < 8; i++) {                                          \
-            if (ts_buf_cap_##FUNC_NAME[i] < max_per_lane) {                   \
-                CSYNCMER_ALIGNED_FREE(ts_pos_bufs_##FUNC_NAME[i]);             \
-                ts_pos_bufs_##FUNC_NAME[i] = (uint32_t*)CSYNCMER_ALIGNED_ALLOC( \
-                    32, max_per_lane * sizeof(uint32_t));                       \
-                if (!ts_pos_bufs_##FUNC_NAME[i]) {                             \
-                    ts_buf_cap_##FUNC_NAME[i] = 0;                             \
-                    CSYNCMER_ALIGNED_FREE(packed); return 0;                    \
-                }                                                              \
-                if (CANONICAL) {                                               \
-                    CSYNCMER_ALIGNED_FREE(ts_str_bufs_##FUNC_NAME[i]);         \
-                    ts_str_bufs_##FUNC_NAME[i] = (uint8_t*)CSYNCMER_ALIGNED_ALLOC(\
-                        32, max_per_lane);                                     \
-                    if (!ts_str_bufs_##FUNC_NAME[i]) {                         \
-                        CSYNCMER_ALIGNED_FREE(ts_pos_bufs_##FUNC_NAME[i]);     \
-                        ts_pos_bufs_##FUNC_NAME[i] = NULL;                     \
-                        ts_buf_cap_##FUNC_NAME[i] = 0;                         \
-                        CSYNCMER_ALIGNED_FREE(packed); return 0;               \
-                    }                                                          \
-                }                                                              \
-                ts_buf_cap_##FUNC_NAME[i] = max_per_lane;                      \
-            }                                                                  \
-        }                                                                      \
-    }                                                                          \
-                                                                               \
-    size_t syncmer_count = 0;                                                  \
-                                                                               \
-    /* Phase 3: Initialize SIMD state */                                       \
-    __m256i f_table = _mm256_load_si256((const __m256i*)CSYNCMER_SIMD_F32);    \
-                                                                               \
-    uint32_t rot = ((S - 1) * 7) & 31;                                        \
-    alignas(32) uint32_t f_rot_arr[8];                                         \
-    for (int i = 0; i < 8; i++) {                                              \
-        uint32_t x = CSYNCMER_SIMD_F32[i];                                    \
-        f_rot_arr[i] = rot ? ((x << rot) | (x >> (32 - rot))) : x;            \
-    }                                                                          \
-    __m256i f_rot_table = _mm256_load_si256((const __m256i*)f_rot_arr);        \
-                                                                               \
-    /* Canonical: RC tables */                                                 \
-    __m256i rc_table_v = _mm256_setzero_si256();                               \
-    __m256i rc_rotr7_table = _mm256_setzero_si256();                           \
-    __m256i c_rot_table = _mm256_setzero_si256();                              \
-    if (CANONICAL) {                                                           \
-        rc_table_v = _mm256_load_si256((const __m256i*)CSYNCMER_SIMD_RC32);    \
-        rc_rotr7_table = _mm256_load_si256(                                    \
-            (const __m256i*)CSYNCMER_SIMD_RC32_ROTR7);                        \
-        alignas(32) uint32_t c_rot_arr[8];                                     \
-        for (int i = 0; i < 8; i++) {                                          \
-            uint32_t cx = CSYNCMER_SIMD_RC32[i];                               \
-            c_rot_arr[i] = rot ? ((cx << rot) | (cx >> (32 - rot))) : cx;      \
-        }                                                                      \
-        c_rot_table = _mm256_load_si256((const __m256i*)c_rot_arr);            \
-    }                                                                          \
-                                                                               \
-    __m256i fw = _mm256_setzero_si256();                                       \
-    __m256i rc = _mm256_setzero_si256();                                       \
-    __m256i prev_remove_base = _mm256_setzero_si256();                         \
-                                                                               \
-    /* Delay buffer */                                                         \
-    size_t delay_size = 1;                                                     \
-    while (delay_size < S) delay_size *= 2;                                    \
-    size_t delay_mask = delay_size - 1;                                        \
-    __m256i* delay_buf = (__m256i*)CSYNCMER_ALIGNED_ALLOC(32,                           \
-        delay_size * sizeof(__m256i));                                         \
-    if (!delay_buf) { CSYNCMER_ALIGNED_FREE(packed); return 0; }               \
-    for (size_t i = 0; i < delay_size; i++)                                    \
-        delay_buf[i] = _mm256_setzero_si256();                                \
-    size_t wr_idx = 0, rd_idx = 0;                                            \
-                                                                               \
-    /* Two-stack: [hash upper 16 bits][position lower 16 bits] */              \
-    __m256i *ring_buf = (__m256i *)CSYNCMER_ALIGNED_ALLOC(32,                            \
-        window_size * sizeof(__m256i));                                        \
-    if (!ring_buf) { CSYNCMER_ALIGNED_FREE(delay_buf); CSYNCMER_ALIGNED_FREE(packed); return 0; } \
-    for (size_t i = 0; i < window_size; i++)                                   \
-        ring_buf[i] = _mm256_set1_epi32((int)UINT32_MAX);                     \
-    __m256i prefix_min = _mm256_set1_epi32((int)UINT32_MAX);                   \
-    __m256i val_mask = _mm256_set1_epi32((int)0xFFFF0000);                     \
-    __m256i pos_mask = _mm256_set1_epi32(0x0000FFFF);                          \
-                                                                               \
-    /* Canonical + positions: strand tracking */                               \
-    uint8_t *strand_ring = NULL;                                               \
-    uint8_t prefix_strand = 0;                                                 \
-    if (CANONICAL && COLLECT_POSITIONS) {                                       \
-        strand_ring = (uint8_t *)CSYNCMER_ALIGNED_ALLOC(32, window_size);              \
-        if (!strand_ring) { CSYNCMER_ALIGNED_FREE(ring_buf);                  \
-            CSYNCMER_ALIGNED_FREE(delay_buf); CSYNCMER_ALIGNED_FREE(packed);   \
-            return 0; }                                                        \
-        for (size_t i = 0; i < window_size; i++) strand_ring[i] = 0;          \
-    }                                                                          \
-                                                                               \
-    size_t ring_idx = 0;                                                       \
-    uint32_t pos = 0;                                                          \
-    uint32_t pos_offset = 0;                                                   \
-    __m256i pos_offset_vec = _mm256_setzero_si256();                           \
-    const uint32_t max_pos_val = 0xFFFF;                                       \
-                                                                               \
-                                                                               \
-    /* Batch buffer for non-canonical positions (transpose approach) */         \
-    alignas(32) __m256i batch_pos[8];                                          \
-    size_t batch_count = 0;                                                    \
-    size_t batch_base_kmer = 0;                                                \
-    alignas(32) uint32_t idx_arr[8] = {0, 1, 2, 3, 4, 5, 6, 7};              \
-    __m256i idx_offsets = _mm256_load_si256((const __m256i*)idx_arr);           \
-    __m256i w_minus_1_vec = _mm256_set1_epi32((int)(window_size - 1));         \
-                                                                               \
-    __m256i mask_2bit = _mm256_set1_epi32(0x03);                               \
-    alignas(32) int32_t gather_base[8];                                        \
-    for (int i = 0; i < 8; i++)                                                \
-        gather_base[i] = (int32_t)(i * bytes_per_chunk);                       \
-    __m256i gather_base_vec = _mm256_load_si256((const __m256i*)gather_base);   \
-                                                                               \
-    /* Validity threshold: min lane length across all lanes.                   \
-     * Must handle chunk_ends[i] <= chunk_starts[i] for short sequences        \
-     * where later lanes have no valid k-mers. */                              \
-    size_t last_lane_limit = chunk_len;                                        \
-    for (int i = 0; i < 8; i++) {                                              \
-        if (chunk_ends[i] > chunk_starts[i]) {                                 \
-            size_t ll = chunk_ends[i] - chunk_starts[i];                       \
-            if (ll < last_lane_limit) last_lane_limit = ll;                    \
-        } else { last_lane_limit = 0; }                                        \
-    }                                                                          \
-                                                                               \
-    __m256i cur_data = _mm256_setzero_si256();                                 \
-    size_t buf_pos = 16;                                                       \
-    size_t seq_pos = 0;                                                        \
-                                                                               \
-    /* === MAIN LOOP === */                                                    \
-    for (size_t iter = 0; iter < max_iter; iter++) {                           \
-        if (buf_pos >= 16) {                                                   \
-            size_t byte_offset = seq_pos / 4;                                  \
-            __m256i byte_off_vec = _mm256_set1_epi32((int32_t)byte_offset);    \
-            __m256i bv_idx = _mm256_add_epi32(gather_base_vec, byte_off_vec);  \
-            cur_data = _mm256_i32gather_epi32((const int*)packed, bv_idx, 1);  \
-            buf_pos = seq_pos % 16;                                            \
-        }                                                                      \
-        __m256i add_base = _mm256_and_si256(                                   \
-            _mm256_srli_epi32(cur_data, (int)(buf_pos * 2)), mask_2bit);       \
-        buf_pos++;                                                             \
-        seq_pos++;                                                             \
-                                                                               \
-        __m256i remove_base = delay_buf[rd_idx];                               \
-        delay_buf[wr_idx] = add_base;                                          \
-        wr_idx = (wr_idx + 1) & delay_mask;                                    \
-        if (iter >= S - 1) rd_idx = (rd_idx + 1) & delay_mask;                \
-                                                                               \
-        /* Forward hash */                                                     \
-        __m256i fw_rotated = csyncmer_simd_rotl7(fw);                          \
-        __m256i add_hash_fw = csyncmer_simd_lookup(f_table, add_base);         \
-        __m256i fw_hash = _mm256_xor_si256(fw_rotated, add_hash_fw);           \
-                                                                               \
-        __m256i hash_out;                                                      \
-        uint8_t strand_mask = 0;                                               \
-                                                                               \
-        if (CANONICAL) {                                                       \
-            __m256i rc_hash;                                                   \
-            if (iter < S - 1) {                                                \
-                fw = fw_hash;                                                  \
-                prev_remove_base = remove_base;                                \
-                continue;                                                      \
-            } else if (iter == S - 1) {                                        \
-                rc = _mm256_setzero_si256();                                   \
-                for (size_t j = 0; j < S; j++) {                               \
-                    size_t bi = (S - 1 - j) & delay_mask;                     \
-                    __m256i bj = delay_buf[bi];                                \
-                    __m256i rv = csyncmer_simd_lookup(rc_table_v, bj);         \
-                    rc = _mm256_xor_si256(csyncmer_simd_rotl7(rc), rv);       \
-                }                                                              \
-                rc_hash = rc;                                                  \
-                __m256i fw_rm = csyncmer_simd_lookup(f_rot_table, remove_base);\
-                fw = _mm256_xor_si256(fw_hash, fw_rm);                        \
-                prev_remove_base = remove_base;                                \
-            } else {                                                           \
-                __m256i rc_rotr = csyncmer_simd_rotr7(rc);                     \
-                __m256i rc_rm = csyncmer_simd_lookup(                          \
-                    rc_rotr7_table, prev_remove_base);                         \
-                __m256i rc_ad = csyncmer_simd_lookup(c_rot_table, add_base);   \
-                rc_hash = _mm256_xor_si256(                                    \
-                    _mm256_xor_si256(rc_rotr, rc_rm), rc_ad);                 \
-                __m256i fw_rm = csyncmer_simd_lookup(f_rot_table, remove_base);\
-                fw = _mm256_xor_si256(fw_hash, fw_rm);                        \
-                rc = rc_hash;                                                  \
-                prev_remove_base = remove_base;                                \
-            }                                                                  \
-            hash_out = _mm256_min_epu32(fw_hash, rc_hash);                     \
-            if (COLLECT_POSITIONS) {                                           \
-                __m256i cmp = _mm256_cmpgt_epi32(                              \
-                    _mm256_xor_si256(fw_hash,                                  \
-                        _mm256_set1_epi32((int)0x80000000)),                   \
-                    _mm256_xor_si256(rc_hash,                                  \
-                        _mm256_set1_epi32((int)0x80000000)));                  \
-                strand_mask = (uint8_t)_mm256_movemask_ps(                    \
-                    _mm256_castsi256_ps(cmp));                                \
-            }                                                                  \
-        } else {                                                               \
-            if (iter >= S - 1) {                                               \
-                __m256i rm = csyncmer_simd_lookup(f_rot_table, remove_base);   \
-                fw = _mm256_xor_si256(fw_hash, rm);                           \
-            } else {                                                           \
-                fw = fw_hash;                                                  \
-                continue;                                                      \
-            }                                                                  \
-            hash_out = fw_hash;                                                \
-        }                                                                      \
-                                                                               \
-        /* Pack hash + position */                                             \
-        __m256i pos_vec = _mm256_set1_epi32((int)pos);                         \
-        __m256i elem = _mm256_or_si256(                                        \
-            _mm256_and_si256(hash_out, val_mask),                              \
-            _mm256_and_si256(pos_vec, pos_mask));                              \
-        ring_buf[ring_idx] = elem;                                             \
-                                                                               \
-        /* Update prefix minimum */                                            \
-        if (CANONICAL && COLLECT_POSITIONS) {                                  \
-            strand_ring[ring_idx] = strand_mask;                               \
-            __m256i pcmp = _mm256_cmpgt_epi32(                                \
-                _mm256_xor_si256(prefix_min,                                   \
-                    _mm256_set1_epi32((int)0x80000000)),                       \
-                _mm256_xor_si256(elem,                                         \
-                    _mm256_set1_epi32((int)0x80000000)));                      \
-            uint8_t umask = (uint8_t)_mm256_movemask_ps(                      \
-                _mm256_castsi256_ps(pcmp));                                    \
-            prefix_min = _mm256_min_epu32(prefix_min, elem);                   \
-            prefix_strand = (prefix_strand & ~umask) |                        \
-                            (strand_mask & umask);                             \
-        } else {                                                               \
-            prefix_min = _mm256_min_epu32(prefix_min, elem);                   \
-        }                                                                      \
-                                                                               \
-        /* Handle 16-bit position overflow */                                  \
-        if (pos == max_pos_val) {                                              \
-            uint32_t delta = (1 << 16) - 2 - 2 * window_size;                 \
-            pos -= delta;                                                      \
-            pos_offset += delta;                                               \
-            pos_offset_vec = _mm256_set1_epi32((int)pos_offset);              \
-            __m256i dv = _mm256_set1_epi32((int)delta);                       \
-            prefix_min = _mm256_sub_epi32(prefix_min, dv);                    \
-            for (size_t j = 0; j < window_size; j++)                           \
-                ring_buf[j] = _mm256_sub_epi32(ring_buf[j], dv);             \
-        }                                                                      \
-                                                                               \
-        pos++;                                                                 \
-        ring_idx++;                                                            \
-                                                                               \
-        /* Suffix recomputation when ring wraps */                             \
-        if (ring_idx == window_size) {                                         \
-            ring_idx = 0;                                                      \
-            __m256i smin = ring_buf[window_size - 1];                          \
-            if (CANONICAL && COLLECT_POSITIONS) {                              \
-                uint8_t sstr = strand_ring[window_size - 1];                   \
-                for (size_t j = window_size - 1; j > 0; j--) {                \
-                    __m256i prev = ring_buf[j - 1];                            \
-                    __m256i sc = _mm256_cmpgt_epi32(                           \
-                        _mm256_xor_si256(smin,                                 \
-                            _mm256_set1_epi32((int)0x80000000)),               \
-                        _mm256_xor_si256(prev,                                 \
-                            _mm256_set1_epi32((int)0x80000000)));              \
-                    uint8_t sm = (uint8_t)_mm256_movemask_ps(                 \
-                        _mm256_castsi256_ps(sc));                              \
-                    smin = _mm256_min_epu32(smin, prev);                       \
-                    sstr = (sstr & ~sm) | (strand_ring[j - 1] & sm);          \
-                    ring_buf[j - 1] = smin;                                    \
-                    strand_ring[j - 1] = sstr;                                 \
-                }                                                              \
-            } else {                                                           \
-                for (size_t j = window_size - 1; j > 0; j--) {                \
-                    smin = _mm256_min_epu32(smin, ring_buf[j - 1]);            \
-                    ring_buf[j - 1] = smin;                                    \
-                }                                                              \
-            }                                                                  \
-            prefix_min = _mm256_set1_epi32((int)UINT32_MAX);                   \
-            if (CANONICAL && COLLECT_POSITIONS) prefix_strand = 0;             \
-        }                                                                      \
-                                                                               \
-        /* === SYNCMER CHECK === */                                            \
-        if (iter < S - 1 + window_size - 1) continue;                         \
-                                                                               \
-        __m256i suf_min = ring_buf[ring_idx];                                  \
-        __m256i min_elem;                                                      \
-        uint8_t overall_strand = 0;                                            \
-                                                                               \
-        if (CANONICAL && COLLECT_POSITIONS) {                                  \
-            uint8_t suf_str = strand_ring[ring_idx];                           \
-            __m256i oc = _mm256_cmpgt_epi32(                                  \
-                _mm256_xor_si256(prefix_min,                                   \
-                    _mm256_set1_epi32((int)0x80000000)),                       \
-                _mm256_xor_si256(suf_min,                                      \
-                    _mm256_set1_epi32((int)0x80000000)));                      \
-            uint8_t om = (uint8_t)_mm256_movemask_ps(                         \
-                _mm256_castsi256_ps(oc));                                      \
-            min_elem = _mm256_min_epu32(prefix_min, suf_min);                  \
-            overall_strand = (prefix_strand & ~om) | (suf_str & om);          \
-        } else {                                                               \
-            min_elem = _mm256_min_epu32(prefix_min, suf_min);                  \
-        }                                                                      \
-                                                                               \
-        __m256i min_pos_vec = _mm256_add_epi32(                                \
-            _mm256_and_si256(min_elem, pos_mask), pos_offset_vec);             \
-        size_t kmer_idx = iter - S + 1 - window_size + 1;                     \
-                                                                               \
-        if (COLLECT_POSITIONS && !CANONICAL) {                                  \
-            /* Non-canonical positions: batch + transpose approach.             \
-             * Keeps the syncmer check off the hot loop critical path. */       \
-            if (batch_count % 8 == 0) batch_base_kmer = kmer_idx;             \
-            batch_pos[batch_count % 8] = min_pos_vec;                          \
-            batch_count++;                                                     \
-                                                                               \
-            if (batch_count % 8 == 0) {                                        \
-                __m256i tp[8];                                                 \
-                csyncmer_transpose_8x8(batch_pos, tp);                         \
-                __m256i bb = _mm256_set1_epi32((int)batch_base_kmer);          \
-                __m256i bfs = _mm256_add_epi32(bb, idx_offsets);               \
-                __m256i bls = _mm256_add_epi32(bfs, w_minus_1_vec);            \
-                for (int lane = 0; lane < 8; lane++) {                         \
-                    __m256i lo = _mm256_set1_epi32(                            \
-                        (int)chunk_starts[lane]);                              \
-                    __m256i ap = _mm256_add_epi32(lo, bfs);                    \
-                    __m256i bisy = _mm256_or_si256(                            \
-                        _mm256_cmpeq_epi32(tp[lane], bfs),                     \
-                        _mm256_cmpeq_epi32(tp[lane], bls));                    \
-                    if (batch_base_kmer + 7 >= last_lane_limit) {              \
-                        __m256i lim = _mm256_set1_epi32(                       \
-                            (int)(chunk_ends[lane] - chunk_starts[lane]));     \
-                        bisy = _mm256_and_si256(bisy,                          \
-                            _mm256_cmpgt_epi32(lim, _mm256_add_epi32(         \
-                                bb, idx_offsets)));                            \
-                    }                                                          \
-                    int bkm = _mm256_movemask_ps(                              \
-                        _mm256_castsi256_ps(bisy));                            \
-                    if (bkm && lane_counts[lane] + 8 <= max_per_lane) {        \
-                        int skm = (~bkm) & 0xFF;                               \
-                        lane_counts[lane] = csyncmer_append_filtered(          \
-                            ap, skm,                                           \
-                            ts_pos_bufs_##FUNC_NAME[lane],                     \
-                            lane_counts[lane]);                                \
-                    }                                                          \
-                }                                                              \
-            }                                                                  \
-        } else if (COLLECT_POSITIONS && CANONICAL) {                           \
-            /* Canonical positions: per-iteration scatter.                      \
-             * Avoids old code's 64 scalar strand bit-extractions. */          \
-            __m256i fs = _mm256_set1_epi32((int)kmer_idx);                    \
-            __m256i ls = _mm256_set1_epi32(                                   \
-                (int)(kmer_idx + window_size - 1));                            \
-            __m256i isy = _mm256_or_si256(                                    \
-                _mm256_cmpeq_epi32(min_pos_vec, fs),                          \
-                _mm256_cmpeq_epi32(min_pos_vec, ls));                         \
-            if (kmer_idx >= last_lane_limit) {                                 \
-                __m256i lims = _mm256_sub_epi32(                              \
-                    _mm256_load_si256((const __m256i*)chunk_ends),             \
-                    _mm256_load_si256((const __m256i*)chunk_starts));          \
-                isy = _mm256_and_si256(isy,                                   \
-                    _mm256_cmpgt_epi32(lims, fs));                            \
-            }                                                                  \
-            int km = _mm256_movemask_ps(_mm256_castsi256_ps(isy));            \
-            while (km) {                                                       \
-                int lane = __builtin_ctz(km);                                  \
-                size_t lc = lane_counts[lane];                                 \
-                ts_pos_bufs_##FUNC_NAME[lane][lc] =                            \
-                    (uint32_t)(chunk_starts[lane] + kmer_idx);                 \
-                ts_str_bufs_##FUNC_NAME[lane][lc] =                            \
-                    (overall_strand >> lane) & 1;                              \
-                lane_counts[lane] = lc + 1;                                    \
-                km &= km - 1;                                                  \
-            }                                                                  \
-        } else {                                                               \
-            /* Count-only: syncmer check + popcount */                         \
-            __m256i fs = _mm256_set1_epi32((int)kmer_idx);                    \
-            __m256i ls = _mm256_set1_epi32(                                   \
-                (int)(kmer_idx + window_size - 1));                            \
-            __m256i isy = _mm256_or_si256(                                    \
-                _mm256_cmpeq_epi32(min_pos_vec, fs),                          \
-                _mm256_cmpeq_epi32(min_pos_vec, ls));                         \
-            if (kmer_idx >= last_lane_limit) {                                 \
-                __m256i lims = _mm256_sub_epi32(                              \
-                    _mm256_load_si256((const __m256i*)chunk_ends),             \
-                    _mm256_load_si256((const __m256i*)chunk_starts));          \
-                isy = _mm256_and_si256(isy,                                   \
-                    _mm256_cmpgt_epi32(lims, fs));                            \
-            }                                                                  \
-            syncmer_count += __builtin_popcount(                               \
-                _mm256_movemask_ps(_mm256_castsi256_ps(isy)));                \
-        }                                                                      \
-    } /* end main loop */                                                      \
-                                                                               \
-    /* Process remaining partial batch / concatenate (positions only) */        \
-    if (COLLECT_POSITIONS && !CANONICAL) {                                     \
-        size_t partial = batch_count % 8;                                      \
-        if (partial > 0) {                                                     \
-            for (size_t pi = partial; pi < 8; pi++)                            \
-                batch_pos[pi] = _mm256_setzero_si256();                        \
-            __m256i tp[8];                                                     \
-            csyncmer_transpose_8x8(batch_pos, tp);                            \
-            for (int lane = 0; lane < 8; lane++) {                             \
-                alignas(32) uint32_t absp[8];                                  \
-                for (int j = 0; j < 8; j++)                                    \
-                    absp[j] = (uint32_t)(chunk_starts[lane] +                  \
-                                         batch_base_kmer + j);                \
-                __m256i ap = _mm256_load_si256((__m256i*)absp);                \
-                __m256i bfs = ap;                                              \
-                __m256i bls = _mm256_add_epi32(ap,                             \
-                    _mm256_set1_epi32((int)(window_size - 1)));                \
-                __m256i lo = _mm256_set1_epi32((int)chunk_starts[lane]);       \
-                __m256i amp = _mm256_add_epi32(tp[lane], lo);                  \
-                __m256i bisy = _mm256_or_si256(                                \
-                    _mm256_cmpeq_epi32(amp, bfs),                              \
-                    _mm256_cmpeq_epi32(amp, bls));                             \
-                alignas(32) uint32_t va[8];                                    \
-                for (int j = 0; j < 8; j++) {                                 \
-                    size_t ak = chunk_starts[lane] + batch_base_kmer + j;     \
-                    va[j] = (j < (int)partial && ak < chunk_ends[lane])       \
-                        ? 0xFFFFFFFF : 0;                                      \
-                }                                                              \
-                bisy = _mm256_and_si256(bisy,                                  \
-                    _mm256_load_si256((__m256i*)va));                           \
-                int bkm = _mm256_movemask_ps(                                  \
-                    _mm256_castsi256_ps(bisy));                                \
-                if (bkm && lane_counts[lane] + 8 <= max_per_lane) {            \
-                    int skm = (~bkm) & 0xFF;                                   \
-                    lane_counts[lane] = csyncmer_append_filtered(              \
-                        ap, skm,                                               \
-                        ts_pos_bufs_##FUNC_NAME[lane],                         \
-                        lane_counts[lane]);                                    \
-                }                                                              \
-            }                                                                  \
-        }                                                                      \
-    }                                                                          \
-    if (COLLECT_POSITIONS) {                                                   \
-        /* Concatenate lane buffers */                                         \
-        size_t total = 0;                                                      \
-        for (int i = 0; i < 8; i++) total += lane_counts[i];                  \
-        if (total > max_positions) {                                           \
-            fprintf(stderr, "csyncmer error: output buffer too small"          \
-                    " (need %zu, have %zu)\n", total, max_positions);          \
-            CSYNCMER_ALIGNED_FREE(ring_buf);                                   \
-            CSYNCMER_ALIGNED_FREE(strand_ring);                                \
-            CSYNCMER_ALIGNED_FREE(delay_buf); CSYNCMER_ALIGNED_FREE(packed);   \
-            return 0;                                                          \
-        }                                                                      \
-        size_t off = 0;                                                        \
-        for (int i = 0; i < 8; i++) {                                          \
-            if (lane_counts[i] > 0) {                                          \
-                memcpy(out_positions + off,                                     \
-                       ts_pos_bufs_##FUNC_NAME[i],                             \
-                       lane_counts[i] * sizeof(uint32_t));                     \
-                if (CANONICAL && out_strands) {                                \
-                    memcpy(out_strands + off,                                   \
-                           ts_str_bufs_##FUNC_NAME[i],                         \
-                           lane_counts[i]);                                    \
-                }                                                              \
-                off += lane_counts[i];                                         \
-            }                                                                  \
-        }                                                                      \
-        syncmer_count = off;                                                   \
-    }                                                                          \
-                                                                               \
-    CSYNCMER_ALIGNED_FREE(ring_buf);                                           \
-    CSYNCMER_ALIGNED_FREE(strand_ring);                                        \
-    CSYNCMER_ALIGNED_FREE(delay_buf);                                          \
-    CSYNCMER_ALIGNED_FREE(packed);                                             \
-    return syncmer_count;                                                      \
+// Shift `bit_mask` (all-ones or zero per lane) into the top of a bitmap word.
+// avg(a, b) = (a + b + 1) >> 1, which is (a >> 1) | (b & 0x8000) for such b as
+// long as bit 0 of a is clear, i.e. for up to 16 pushes into a zeroed word.
+static inline __m256i csyncmer_push_bit(__m256i word, __m256i bit_mask) {
+    return _mm256_avg_epu16(word, bit_mask);
 }
 
-/* Generate all 4 TWOSTACK variants */
-CSYNCMER_DEFINE_TWOSTACK_SIMD_32(csyncmer_twostack_simd_32_count_,              0, 0)
-CSYNCMER_DEFINE_TWOSTACK_SIMD_32(csyncmer_twostack_simd_32_positions_,          0, 1)
-CSYNCMER_DEFINE_TWOSTACK_SIMD_32(csyncmer_twostack_simd_32_canonical_count_,    1, 0)
-CSYNCMER_DEFINE_TWOSTACK_SIMD_32(csyncmer_twostack_simd_32_canonical_positions_,1, 1)
+// Always called with constant CANONICAL and COLLECT, one instance per variant.
+static inline __attribute__((always_inline)) size_t csyncmer_twostack_simd_32_(
+    const char* sequence,
+    size_t length,
+    size_t K,
+    size_t S,
+    uint32_t* out_positions,
+    uint8_t* out_strands,
+    size_t max_positions,
+    const int CANONICAL,
+    const int COLLECT
+) {
+    if (!sequence || length < K || S < 2 || S >= K) return 0;
+    if (COLLECT && max_positions == 0) return 0;
+
+    const size_t window_size = K - S + 1;
+    const size_t num_kmers = length - K + 1;
+    if (num_kmers < 64) {
+        if (!COLLECT) { out_positions = NULL; out_strands = NULL; }
+        return CANONICAL
+            ? csyncmer_canonical_rescan_32_(sequence, length, K, S,
+                                            out_positions, out_strands, max_positions)
+            : csyncmer_rescan_32_(sequence, length, K, S,
+                                  out_positions, NULL, max_positions);
+    }
+
+    // Tiles are small enough for the scratch area to stay in L2, and long enough
+    // for the K-1 warm-up iterations of each to be cheap.
+    size_t chunk_len = (num_kmers + 63) / 64 * 4;
+    const size_t max_chunk_len = 4096 + 8 * (K / 4 * 4);
+    if (chunk_len > max_chunk_len) chunk_len = max_chunk_len;
+    const size_t tile_kmers = 16 * chunk_len;
+    const size_t num_rows = (chunk_len + K - 1 + 15) / 16;
+
+    // Scratch area, in vectors. `words` and `strands` are also read S and
+    // window_size - 1 iterations back: rows before the tile are zero.
+    const size_t word_lead = S / 16 + 1;
+    const size_t strand_lead = (window_size - 1) / 16 + 1;
+    const size_t packed_vecs = (tile_kmers + K + 32) / 128 + 3;
+    const size_t total_vecs = packed_vecs + 2 * (word_lead + num_rows)
+        + (strand_lead + num_rows) + 2 * num_rows + 2 * (window_size + 1);
+    __m256i* scratch = (__m256i*)CSYNCMER_ALIGNED_ALLOC(32, total_vecs * sizeof(__m256i));
+    if (!scratch) return 0;
+    __m256i* packed = scratch;
+    __m256i* words = packed + packed_vecs + 2 * word_lead;  // [row][2]: 16 bases per lane
+    __m256i* strands = words + 2 * num_rows + strand_lead;  // [row]: strand of each s-mer
+    __m256i* hits = strands + num_rows;                     // [row]: is a syncmer
+    __m256i* hit_strands = hits + num_rows;                 // [row]: strand of its minimum
+    __m256i* ring = hit_strands + num_rows;                 // hashes of the current window
+    __m256i* suffix_min = ring + window_size + 1;           // [j]: min of ring[j..]
+    memset(words - 2 * word_lead, 0, 2 * word_lead * sizeof(__m256i));
+    memset(strands - strand_lead, 0, strand_lead * sizeof(__m256i));
+
+    // Hash tables: contribution of the base entering and leaving an s-mer.
+    // Each 128-bit half holds the 4 entries.
+    alignas(32) uint32_t fw_in[8], fw_out[8], rc_in[8], rc_out[8];
+    const uint32_t rot = (uint32_t)((S * 7) & 31);
+    for (int i = 0; i < 8; i++) {
+        uint32_t f = CSYNCMER_SIMD_F32[i], c = CSYNCMER_SIMD_RC32[i];
+        fw_in[i] = f;
+        fw_out[i] = rot ? (f << rot) | (f >> (32 - rot)) : f;
+        rc_in[i] = csyncmer_rotr7_32(rot ? (c << rot) | (c >> (32 - rot)) : c);
+        rc_out[i] = CSYNCMER_SIMD_RC32_ROTR7[i];
+    }
+    const __m256i fw_in_v = _mm256_load_si256((const __m256i*)fw_in);
+    const __m256i fw_out_v = _mm256_load_si256((const __m256i*)fw_out);
+    const __m256i rc_in_v = _mm256_load_si256((const __m256i*)rc_in);
+    const __m256i rc_out_v = _mm256_load_si256((const __m256i*)rc_out);
+
+    // Rolling starts from the hash of S 'A's (code 0, like the zeroed history),
+    // so the first S iterations are not a special case.
+    uint32_t fw_init = 0, rc_init = 0;
+    for (size_t j = 0; j < S; j++) {
+        fw_init = csyncmer_rotl7_32(fw_init) ^ CSYNCMER_SIMD_F32[0];
+        rc_init = csyncmer_rotl7_32(rc_init) ^ CSYNCMER_SIMD_RC32[0];
+    }
+
+    // Chunk 2i is handled by 32-bit lane i of the "even" vectors, 2i+1 by "odd"
+    const __m256i even_offsets = _mm256_mullo_epi32(
+        _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14),
+        _mm256_set1_epi32((int)(chunk_len / 4)));
+    const __m256i odd_offsets = _mm256_add_epi32(
+        even_offsets, _mm256_set1_epi32((int)(chunk_len / 4)));
+
+    const __m128i word_shl = _mm_cvtsi32_si128((int)(S % 16 * 2));
+    const __m128i word_shr = _mm_cvtsi32_si128((int)(32 - S % 16 * 2));
+    const __m128i strand_shl = _mm_cvtsi32_si128((int)((window_size - 1) % 16));
+    const __m128i strand_shr = _mm_cvtsi32_si128((int)(16 - (window_size - 1) % 16));
+    const __m256i all_ones = _mm256_set1_epi32(-1);
+
+    size_t total = 0;
+    for (size_t tile = 0; tile < num_kmers; tile += tile_kmers) {
+        const size_t kmers_left = num_kmers - tile;
+
+        size_t shortest_lane = 0;  // valid k-mers in the last lane
+        if (kmers_left > 15 * chunk_len) shortest_lane = kmers_left - 15 * chunk_len;
+        if (shortest_lane > chunk_len) shortest_lane = chunk_len;
+
+        // Round up so that only the end of the sequence goes through the packer's
+        // tail loop
+        size_t tile_len = (tile_kmers + K - 1 + 31) / 32 * 32;
+        if (tile_len > length - tile) tile_len = length - tile;
+        memset((uint8_t*)packed + tile_len / 8 * 2, 0,
+               packed_vecs * sizeof(__m256i) - tile_len / 8 * 2);
+        csyncmer_pack_seq_2bit(sequence + tile, tile_len, (uint8_t*)packed);
+
+        __m256i fw0 = _mm256_set1_epi32((int)fw_init), fw1 = fw0;
+        __m256i rc0 = _mm256_set1_epi32((int)rc_init), rc1 = rc0;
+        __m256i prefix_min = all_ones;
+        size_t ring_idx = 0;
+        for (size_t j = 0; j <= window_size; j++)
+            ring[j] = suffix_min[j] = all_ones;
+
+        for (size_t row = 0; row < num_rows; row++) {
+            // Next 16 bases of each chunk, and the 16 that lag them by S
+            __m256i* w = words + 2 * row;
+            const __m256i row_offset = _mm256_set1_epi32((int)(4 * row));
+            __m256i in0 = _mm256_i32gather_epi32((const int*)packed,
+                _mm256_add_epi32(even_offsets, row_offset), 1);
+            __m256i in1 = _mm256_i32gather_epi32((const int*)packed,
+                _mm256_add_epi32(odd_offsets, row_offset), 1);
+            w[0] = in0;
+            w[1] = in1;
+            const __m256i* wd = w - 2 * (S / 16);
+            __m256i out0 = _mm256_or_si256(_mm256_sll_epi32(wd[0], word_shl),
+                                           _mm256_srl_epi32(wd[-2], word_shr));
+            __m256i out1 = _mm256_or_si256(_mm256_sll_epi32(wd[1], word_shl),
+                                           _mm256_srl_epi32(wd[-1], word_shr));
+
+            // Hashes of the 16 s-mers that these bases complete
+            __m256i hashes[16];
+            __m256i forward_bits = _mm256_setzero_si256();
+            for (int it = 0; it < 16; it++) {
+                // Roll the hashes
+                fw0 = _mm256_xor_si256(csyncmer_simd_rotl7(fw0), _mm256_xor_si256(
+                    csyncmer_simd_lookup(fw_in_v, in0), csyncmer_simd_lookup(fw_out_v, out0)));
+                fw1 = _mm256_xor_si256(csyncmer_simd_rotl7(fw1), _mm256_xor_si256(
+                    csyncmer_simd_lookup(fw_in_v, in1), csyncmer_simd_lookup(fw_out_v, out1)));
+                __m256i h0 = fw0, h1 = fw1;
+                if (CANONICAL) {
+                    rc0 = _mm256_xor_si256(csyncmer_simd_rotr7(rc0), _mm256_xor_si256(
+                        csyncmer_simd_lookup(rc_in_v, in0), csyncmer_simd_lookup(rc_out_v, out0)));
+                    rc1 = _mm256_xor_si256(csyncmer_simd_rotr7(rc1), _mm256_xor_si256(
+                        csyncmer_simd_lookup(rc_in_v, in1), csyncmer_simd_lookup(rc_out_v, out1)));
+                    h0 = _mm256_min_epu32(fw0, rc0);
+                    h1 = _mm256_min_epu32(fw1, rc1);
+                    if (COLLECT)
+                        forward_bits = csyncmer_push_bit(forward_bits, _mm256_blend_epi16(
+                            _mm256_cmpeq_epi32(h0, fw0), _mm256_cmpeq_epi32(h1, fw1), 0xAA));
+                }
+                in0 = _mm256_srli_epi32(in0, 2);
+                in1 = _mm256_srli_epi32(in1, 2);
+                out0 = _mm256_srli_epi32(out0, 2);
+                out1 = _mm256_srli_epi32(out1, 2);
+
+                // Upper halves of the 16 hashes, in chunk order
+                hashes[it] = _mm256_blend_epi16(_mm256_srli_epi32(h0, 16), h1, 0xAA);
+            }
+
+            // Slide the window over them
+            __m256i not_hit_bits = _mm256_setzero_si256();
+            __m256i first_bits = _mm256_setzero_si256();
+            for (int it = 0; it < 16; it++) {
+                const __m256i hash = hashes[it];
+
+                // Ring full: recompute the suffix minima. ring[0] is mirrored to
+                // ring[window_size], as ring[ring_idx + 1] is read below.
+                if (ring_idx == window_size) {
+                    __m256i m = all_ones;
+                    for (size_t j = window_size - 1; j > 0; j--) {
+                        m = _mm256_min_epu16(m, ring[j]);
+                        suffix_min[j] = m;
+                    }
+                    prefix_min = all_ones;
+                    ring[window_size] = hash;
+                    ring_idx = 0;
+                }
+
+                // `hash` is the last s-mer of the window, ring[ring_idx + 1] the first
+                const __m256i first = ring[ring_idx + 1];
+                const __m256i others = _mm256_min_epu16(prefix_min, suffix_min[ring_idx + 1]);
+                const __m256i window_min = _mm256_min_epu16(others, hash);
+                ring[ring_idx] = hash;
+                prefix_min = _mm256_min_epu16(prefix_min, hash);
+                ring_idx++;
+
+                const __m256i is_first = _mm256_cmpeq_epi16(window_min, first);
+                const __m256i not_last = _mm256_cmpeq_epi16(window_min, others);
+                not_hit_bits = csyncmer_push_bit(not_hit_bits,
+                                                 _mm256_andnot_si256(is_first, not_last));
+                if (CANONICAL && COLLECT)
+                    first_bits = csyncmer_push_bit(first_bits, is_first);
+            }
+
+            // Bit b of this row is k-mer 16 * row + b - (K - 1) of the chunk. Drop
+            // those before the first one, and past the end of each lane.
+            const size_t row_start = 16 * row, row_end = row_start + 16;
+            __m256i row_hits = _mm256_xor_si256(not_hit_bits, all_ones);
+            if (row_start < K - 1)
+                row_hits = _mm256_and_si256(row_hits, _mm256_set1_epi16((short)(
+                    row_end <= K - 1 ? 0 : 0xFFFFu << (K - 1 - row_start))));
+            if (row_end > K - 1 + shortest_lane) {
+                alignas(32) uint16_t valid[16];
+                for (size_t lane = 0; lane < 16; lane++) {
+                    size_t start = lane * chunk_len;
+                    size_t n = kmers_left > start ? kmers_left - start : 0;
+                    size_t end = K - 1 + (n < chunk_len ? n : chunk_len);
+                    valid[lane] = (uint16_t)(end >= row_end ? 0xFFFF :
+                        end <= row_start ? 0 : (1u << (end - row_start)) - 1);
+                }
+                row_hits = _mm256_and_si256(row_hits, _mm256_load_si256((const __m256i*)valid));
+            }
+            hits[row] = row_hits;
+
+            if (CANONICAL && COLLECT) {
+                // Strand of the minimum: that of the first s-mer (window_size - 1
+                // iterations ago) if it is the minimum, else that of the last
+                __m256i last_strand = _mm256_xor_si256(forward_bits, all_ones);
+                strands[row] = last_strand;
+                const __m256i* sd = strands + row - (window_size - 1) / 16;
+                __m256i first_strand = _mm256_or_si256(
+                    _mm256_sll_epi16(sd[0], strand_shl),
+                    _mm256_srl_epi16(sd[-1], strand_shr));
+                hit_strands[row] = _mm256_or_si256(
+                    _mm256_and_si256(first_bits, first_strand),
+                    _mm256_andnot_si256(first_bits, last_strand));
+            }
+        }
+
+        const size_t tile_start = total;
+        for (size_t row = 0; row < num_rows; row++) {
+            uint64_t h[4];
+            memcpy(h, &hits[row], sizeof(h));
+            for (int i = 0; i < 4; i++) total += (size_t)__builtin_popcountll(h[i]);
+        }
+        if (!COLLECT || total > max_positions) continue;  // too small: only count
+
+        // Bitmaps to positions, 64 k-mers of a lane at a time
+        const uint16_t* hit_words = (const uint16_t*)hits;
+        const uint16_t* strand_words = (const uint16_t*)hit_strands;
+        size_t n = tile_start;
+        for (size_t lane = 0; lane < 16; lane++) {
+            uint32_t base = (uint32_t)(tile + lane * chunk_len - (K - 1));
+            for (size_t row = 0; row < num_rows; row += 4, base += 64) {
+                uint64_t h = 0, s = 0;
+                for (size_t i = 0; i < 4 && row + i < num_rows; i++) {
+                    h |= (uint64_t)hit_words[16 * (row + i) + lane] << (16 * i);
+                    if (CANONICAL)
+                        s |= (uint64_t)strand_words[16 * (row + i) + lane] << (16 * i);
+                }
+                for (; h; h &= h - 1, n++) {
+                    int bit = __builtin_ctzll(h);
+                    out_positions[n] = base + (uint32_t)bit;
+                    if (CANONICAL && out_strands) out_strands[n] = (uint8_t)((s >> bit) & 1);
+                }
+            }
+        }
+    }
+    CSYNCMER_ALIGNED_FREE(scratch);
+
+    if (COLLECT && total > max_positions) {
+        fprintf(stderr, "csyncmer error: output buffer too small"
+                " (need %zu, have %zu)\n", total, max_positions);
+        return 0;
+    }
+    return total;
+}
 
 /* Public API wrappers preserving existing signatures */
 
@@ -1775,8 +1386,8 @@ static inline size_t csyncmer_twostack_simd_32_count(
     size_t K,
     size_t S
 ) {
-    return csyncmer_twostack_simd_32_count_(sequence, length, K, S,
-                                             NULL, NULL, 0);
+    return csyncmer_twostack_simd_32_(sequence, length, K, S,
+                                             NULL, NULL, 0, 0, 0);
 }
 
 static inline size_t csyncmer_twostack_simd_32_positions(
@@ -1787,9 +1398,9 @@ static inline size_t csyncmer_twostack_simd_32_positions(
     uint32_t* out_positions,
     size_t max_positions
 ) {
-    return csyncmer_twostack_simd_32_positions_(sequence, length, K, S,
+    return csyncmer_twostack_simd_32_(sequence, length, K, S,
                                                  out_positions, NULL,
-                                                 max_positions);
+                                                 max_positions, 0, 1);
 }
 
 static inline size_t csyncmer_twostack_simd_32_canonical_count(
@@ -1798,8 +1409,8 @@ static inline size_t csyncmer_twostack_simd_32_canonical_count(
     size_t K,
     size_t S
 ) {
-    return csyncmer_twostack_simd_32_canonical_count_(sequence, length, K, S,
-                                                       NULL, NULL, 0);
+    return csyncmer_twostack_simd_32_(sequence, length, K, S,
+                                                       NULL, NULL, 0, 1, 0);
 }
 
 static inline size_t csyncmer_twostack_simd_32_canonical_positions(
@@ -1811,8 +1422,8 @@ static inline size_t csyncmer_twostack_simd_32_canonical_positions(
     uint8_t* out_strands,
     size_t max_positions
 ) {
-    return csyncmer_twostack_simd_32_canonical_positions_(
-        sequence, length, K, S, out_positions, out_strands, max_positions);
+    return csyncmer_twostack_simd_32_(
+        sequence, length, K, S, out_positions, out_strands, max_positions, 1, 1);
 }
 
 // Note on TG-count optimization (from simd-minimizers)
@@ -1890,11 +1501,8 @@ static inline size_t csyncmer_twostack_simd_32_canonical_positions(
 // original sequence. Segments shorter than K produce no syncmers, matching the
 // convention that a syncmer may never span an ambiguous base.
 //
-// Cost is one linear scan for the segment boundaries; the hot loops stay
-// branch-free. The scan is byte-at-a-time and runs at roughly 3 GB/s, which is
-// not free relative to the kernels themselves (~+70% on count, ~+25% on
-// positions) -- call the core routines directly if the input is known to be
-// unambiguous.
+// Cost is one linear scan for the segment boundaries, 32 bytes at a time with
+// AVX2; the hot loops stay branch-free.
 //
 // On a buffer too small to hold every position, the positions wrappers return 0
 // and print to stderr, exactly like the core routines -- never a truncated
@@ -1908,26 +1516,38 @@ static inline int csyncmer_is_acgt(char c) {
     }
 }
 
+// End of the run starting at i of bytes for which csyncmer_is_acgt() == acgt.
+static inline size_t csyncmer_acgt_run_end(
+    const char* sequence, size_t length, size_t i, int acgt
+) {
+#ifdef __AVX2__
+    for (; i + 32 <= length; i += 32) {
+        uint32_t mask = (uint32_t)_mm256_movemask_epi8(csyncmer_simd_acgt_mask(
+            _mm256_loadu_si256((const __m256i*)(sequence + i))));
+        if (acgt) mask = ~mask;
+        if (mask) return i + (size_t)__builtin_ctz(mask);
+    }
+#endif
+    while (i < length && csyncmer_is_acgt(sequence[i]) == acgt) i++;
+    return i;
+}
+
 // Returns 1 and sets [*beg,*end) to the next maximal ACGT-only run at or after
 // *cursor, advancing *cursor past it; returns 0 when the sequence is exhausted.
 static inline int csyncmer_next_acgt_segment(
     const char* sequence, size_t length, size_t* cursor,
     size_t* beg, size_t* end
 ) {
-    size_t i = *cursor;
-    while (i < length && !csyncmer_is_acgt(sequence[i])) i++;
+    size_t i = csyncmer_acgt_run_end(sequence, length, *cursor, 0);
     if (i >= length) { *cursor = length; return 0; }
-    size_t j = i;
-    while (j < length && csyncmer_is_acgt(sequence[j])) j++;
-    *beg = i; *end = j; *cursor = j;
+    *beg = i;
+    *end = *cursor = csyncmer_acgt_run_end(sequence, length, i, 1);
     return 1;
 }
 
 // True if the sequence is entirely A/C/G/T, i.e. safe for the core routines.
 static inline int csyncmer_is_acgt_only(const char* sequence, size_t length) {
-    for (size_t i = 0; i < length; i++)
-        if (!csyncmer_is_acgt(sequence[i])) return 0;
-    return 1;
+    return csyncmer_acgt_run_end(sequence, length, 0, 1) >= length;
 }
 
 // Like the core routines, these return 0 (and print to stderr) if the output

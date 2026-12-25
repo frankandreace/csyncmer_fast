@@ -217,82 +217,32 @@ static inline size_t csyncmer_hash_only_multi(
         _mm256_store_si256(&hash_buf[0], h0);
     }
 
-    // Set up rolling state
-    fw = _mm256_xor_si256(fw_hash_0,
-                          csyncmer_simd_lookup(f_rot_table, init_bases[0]));
-    __m256i prev_rm = init_bases[0];
-
-    // ---- Inline extraction cursors (raw variables, no struct) ----
-    // Add cursor: base at position (si + S - 1); for si=1 that's position S
-    size_t add_grp = S / 16;
-    int add_left = 16 - (int)(S % 16);
-    __m256i add_word;
-    {
-        __m256i aw = _mm256_load_si256(
-            (const __m256i*)(interleaved + add_grp * 32));
-        int add_off = (int)(S % 16);
-        add_word = (add_off > 0) ? _mm256_srli_epi32(aw, add_off * 2) : aw;
+    // Rolling hash: s-mer si takes in base si + S - 1 and drops base si - 1. The
+    // dropped base is XORed in after the rotation, hence the extra rotl7.
+    const __m256i f_out_table = csyncmer_simd_rotl7(f_rot_table);
+    const __m256i* groups = (const __m256i*)interleaved;  // 16 bases per lane each
+    size_t in_pos = S, out_pos = 0;
+    for (size_t si = 1; si < max_num_smers; ) {
+        // Run until either position crosses into the next group. Lookups ignore
+        // all but the low 2 bits, so shifting a group along is enough.
+        __m256i in = _mm256_srl_epi32(groups[in_pos / 16],
+                                      _mm_cvtsi32_si128((int)(in_pos % 16 * 2)));
+        __m256i out = _mm256_srl_epi32(groups[out_pos / 16],
+                                       _mm_cvtsi32_si128((int)(out_pos % 16 * 2)));
+        size_t run = 16 - (in_pos % 16 > out_pos % 16 ? in_pos % 16 : out_pos % 16);
+        if (run > max_num_smers - si) run = max_num_smers - si;
+        in_pos += run;
+        out_pos += run;
+        for (size_t end = si + run; si < end; si++) {
+            fw = _mm256_xor_si256(csyncmer_simd_rotl7(fw), _mm256_xor_si256(
+                csyncmer_simd_lookup(f_table, in), csyncmer_simd_lookup(f_out_table, out)));
+            rc = _mm256_xor_si256(csyncmer_simd_rotr7(rc), _mm256_xor_si256(
+                csyncmer_simd_lookup(c_rot_table, in), csyncmer_simd_lookup(rc_rotr7_table, out)));
+            in = _mm256_srli_epi32(in, 2);
+            out = _mm256_srli_epi32(out, 2);
+            _mm256_store_si256(&hash_buf[si], _mm256_min_epu32(fw, rc));
+        }
     }
-
-    // Remove cursor: base at position si; for si=1 that's position 1
-    size_t rm_grp = 0;
-    int rm_left = 15;
-    __m256i rm_word = _mm256_srli_epi32(
-        _mm256_load_si256((const __m256i*)interleaved), 2);
-
-    // ---- Rolling hash loop (4x unrolled) ----
-    // Cursor state as raw locals so the compiler can keep them in registers.
-    // Each cursor: extract base = word & mask, then word >>= 2.
-    // Every 16th extraction, reload next interleaved group.
-
-#define EXTRACT_ADD(var) do {                                               \
-    var = _mm256_and_si256(add_word, mask);                                  \
-    add_word = _mm256_srli_epi32(add_word, 2);                              \
-    if (__builtin_expect(--add_left == 0, 0)) {                             \
-        add_left = 16; add_grp++;                                           \
-        add_word = _mm256_load_si256(                                       \
-            (const __m256i*)(interleaved + add_grp * 32));                  \
-    }                                                                       \
-} while(0)
-
-#define EXTRACT_RM(var) do {                                                \
-    var = _mm256_and_si256(rm_word, mask);                                   \
-    rm_word = _mm256_srli_epi32(rm_word, 2);                                \
-    if (__builtin_expect(--rm_left == 0, 0)) {                              \
-        rm_left = 16; rm_grp++;                                             \
-        rm_word = _mm256_load_si256(                                        \
-            (const __m256i*)(interleaved + rm_grp * 32));                   \
-    }                                                                       \
-} while(0)
-
-#define HASH_ONE_ITER(SI) do {                                              \
-    __m256i add_base, remove_base;                                          \
-    EXTRACT_ADD(add_base);                                                  \
-    EXTRACT_RM(remove_base);                                                \
-                                                                            \
-    __m256i fw_hash = _mm256_xor_si256(                                     \
-        csyncmer_simd_rotl7(fw),                                            \
-        csyncmer_simd_lookup(f_table, add_base));                           \
-    fw = _mm256_xor_si256(fw_hash,                                          \
-        csyncmer_simd_lookup(f_rot_table, remove_base));                    \
-                                                                            \
-    __m256i rc_hash = _mm256_xor_si256(                                     \
-        _mm256_xor_si256(csyncmer_simd_rotr7(rc),                           \
-            csyncmer_simd_lookup(rc_rotr7_table, prev_rm)),                 \
-        csyncmer_simd_lookup(c_rot_table, add_base));                       \
-    rc = rc_hash;                                                           \
-    prev_rm = remove_base;                                                  \
-                                                                            \
-    __m256i can = _mm256_min_epu32(fw_hash, rc_hash);                       \
-    _mm256_store_si256(&hash_buf[(SI)], can);                              \
-} while(0)
-
-    for (size_t si = 1; si < max_num_smers; si++) {
-        HASH_ONE_ITER(si);
-    }
-#undef EXTRACT_ADD
-#undef EXTRACT_RM
-#undef HASH_ONE_ITER
 
     if (out_hash_buf)
         *out_hash_buf = hash_buf;

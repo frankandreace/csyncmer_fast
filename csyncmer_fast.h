@@ -494,9 +494,18 @@ static inline void csyncmer_ensure_tables_initialized(void) {
 // ============================================================================
 // 64-bit Iterator API (scalar, portable, exact)
 // ============================================================================
+// Like the default functions, the iterators split at N's and other non-ACGT
+// letters: they walk one ACGT-only segment after the other.
+
+static inline int csyncmer_next_acgt_segment(
+    const char* sequence, size_t length, size_t* cursor, size_t* beg, size_t* end);
 
 // Optimized iterator state - shared lookup tables, local variable caching
 typedef struct CsyncmerIteratorSinglestrand {
+    size_t length;
+    size_t K;
+    size_t cursor;             // Where to look for the next segment
+    size_t beg;                // Start of the current segment
     const uint8_t* seq;
     uint64_t* hash_buffer;
     uint64_t hash;
@@ -504,12 +513,63 @@ typedef struct CsyncmerIteratorSinglestrand {
     uint64_t min_hash;
     size_t min_pos;
     size_t kmer_idx;
-    size_t num_kmers;
+    size_t end_kmer;           // End of the current segment's k-mers
     size_t window_size;
     size_t S;
     size_t buf_mask;
     uint64_t f_rot[4];  // Small rotation table (fits in cache line)
 } CsyncmerIteratorSinglestrand;
+
+// Move to the next segment of at least K letters and hash its first window.
+// Returns 0 if there is none.
+static inline int csyncmer_iterator_next_segment_singlestrand_(CsyncmerIteratorSinglestrand* iter) {
+    const size_t S = iter->S;
+    size_t cursor = iter->cursor, beg, end;  // iter itself stays in registers
+    do {
+        if (!csyncmer_next_acgt_segment((const char*)iter->seq, iter->length,
+                                        &cursor, &beg, &end)) return 0;
+    } while (end - beg < iter->K);
+    iter->cursor = cursor;
+    iter->beg = beg;
+    iter->end_kmer = end - iter->K + 1;
+
+    // Use shared static tables for initialization
+    const uint64_t* F_ASCII = CSYNCMER_F_ASCII_64;
+    const uint8_t* IDX_ASCII = CSYNCMER_IDX_ASCII;
+
+    // Compute first s-mer hash
+    uint64_t hash = 0;
+    for (size_t j = 0; j < S; ++j) {
+        hash = csyncmer_rotl7_64(hash) ^ F_ASCII[iter->seq[beg + j]];
+    }
+    iter->hash = hash;
+    iter->fw = hash ^ iter->f_rot[IDX_ASCII[iter->seq[beg]]];
+    iter->hash_buffer[beg & iter->buf_mask] = hash;
+
+    // Fill initial window with remaining s-mer hashes
+    for (size_t i = beg + 1; i < beg + iter->window_size; ++i) {
+        hash = csyncmer_rotl7_64(iter->fw) ^ F_ASCII[iter->seq[i + S - 1]];
+        iter->fw = hash ^ iter->f_rot[IDX_ASCII[iter->seq[i]]];
+        iter->hash_buffer[i & iter->buf_mask] = hash;
+    }
+    iter->hash = hash;
+
+    // Find minimum in first window
+    uint64_t min_hash = UINT64_MAX;
+    size_t min_pos = beg;
+    for (size_t i = beg; i < beg + iter->window_size; ++i) {
+        uint64_t h = iter->hash_buffer[i & iter->buf_mask];
+        if (h < min_hash) {
+            min_hash = h;
+            min_pos = i;
+        }
+    }
+    iter->min_hash = min_hash;
+    iter->min_pos = min_pos;
+    iter->kmer_idx = beg;
+
+    return 1;
+}
 
 // Create iterator for closed syncmer detection
 // K = total syncmer length, S = smer size (window_size = K - S + 1)
@@ -530,9 +590,14 @@ static inline CsyncmerIteratorSinglestrand* csyncmer_iterator_create_singlestran
     if (!iter) return NULL;
 
     iter->seq = (const uint8_t*)sequence;
+    iter->length = length;
+    iter->K = K;
     iter->S = S;
     iter->window_size = K - S + 1;
-    iter->num_kmers = length - K + 1;
+    iter->cursor = 0;
+    iter->beg = 0;
+    iter->end_kmer = 0;
+    iter->kmer_idx = 1;  // Exhausted, unless there is a segment
 
     // Initialize S-dependent rotation table
     csyncmer_make_f_rot_64(S, iter->f_rot);
@@ -547,41 +612,7 @@ static inline CsyncmerIteratorSinglestrand* csyncmer_iterator_create_singlestran
         return NULL;
     }
 
-    // Use shared static tables for initialization
-    const uint64_t* F_ASCII = CSYNCMER_F_ASCII_64;
-    const uint8_t* IDX_ASCII = CSYNCMER_IDX_ASCII;
-
-    // Compute first s-mer hash
-    uint64_t hash = 0;
-    for (size_t j = 0; j < S; ++j) {
-        hash = csyncmer_rotl7_64(hash) ^ F_ASCII[iter->seq[j]];
-    }
-    iter->hash = hash;
-    iter->fw = hash ^ iter->f_rot[IDX_ASCII[iter->seq[0]]];
-    iter->hash_buffer[0] = hash;
-
-    // Fill initial window with remaining s-mer hashes
-    for (size_t i = 1; i < iter->window_size; ++i) {
-        hash = csyncmer_rotl7_64(iter->fw) ^ F_ASCII[iter->seq[i + S - 1]];
-        iter->fw = hash ^ iter->f_rot[IDX_ASCII[iter->seq[i]]];
-        iter->hash_buffer[i & iter->buf_mask] = hash;
-    }
-    iter->hash = hash;
-
-    // Find minimum in first window
-    uint64_t min_hash = UINT64_MAX;
-    size_t min_pos = 0;
-    for (size_t i = 0; i < iter->window_size; ++i) {
-        uint64_t h = iter->hash_buffer[i];
-        if (h < min_hash) {
-            min_hash = h;
-            min_pos = i;
-        }
-    }
-    iter->min_hash = min_hash;
-    iter->min_pos = min_pos;
-    iter->kmer_idx = 0;
-
+    csyncmer_iterator_next_segment_singlestrand_(iter);
     return iter;
 }
 
@@ -592,10 +623,11 @@ static inline int csyncmer_iterator_next_singlestrand(
 ) {
     if (!iter) return 0;
 
+next_segment:;
     // Cache hot state in local variables for register allocation
     const uint8_t* seq = iter->seq;
     size_t kmer_idx = iter->kmer_idx;
-    const size_t num_kmers = iter->num_kmers;
+    const size_t end_kmer = iter->end_kmer;
     const size_t window_size = iter->window_size;
     const size_t S = iter->S;
     uint64_t hash = iter->hash;
@@ -611,18 +643,18 @@ static inline int csyncmer_iterator_next_singlestrand(
     const uint8_t* IDX_ASCII = CSYNCMER_IDX_ASCII;
 
     // Check first k-mer on first call
-    if (kmer_idx == 0) {
-        size_t min_offset = min_pos;
+    if (kmer_idx == iter->beg) {
+        size_t min_offset = min_pos - kmer_idx;
         if (min_offset == 0 || min_offset == window_size - 1) {
-            *pos = 0;
-            iter->kmer_idx = 1;
+            *pos = kmer_idx;
+            iter->kmer_idx = kmer_idx + 1;
             return 1;
         }
-        kmer_idx = 1;
+        kmer_idx++;
     }
 
     // Main loop
-    while (kmer_idx < num_kmers) {
+    while (kmer_idx < end_kmer) {
         size_t i = kmer_idx + window_size - 1;
 
         // Compute new hash for the new s-mer entering the window
@@ -666,12 +698,8 @@ static inline int csyncmer_iterator_next_singlestrand(
         }
     }
 
-    // Write back state on exhaustion
-    iter->hash = hash;
-    iter->fw = fw;
-    iter->min_hash = min_hash;
-    iter->min_pos = min_pos;
     iter->kmer_idx = kmer_idx;
+    if (csyncmer_iterator_next_segment_singlestrand_(iter)) goto next_segment;
     return 0;  // Exhausted
 }
 
@@ -691,6 +719,10 @@ static inline void csyncmer_iterator_destroy_singlestrand(CsyncmerIteratorSingle
 
 // Canonical iterator state - computes min(forward, reverse_complement) hash
 typedef struct CsyncmerIterator {
+    size_t length;
+    size_t K;
+    size_t cursor;             // Where to look for the next segment
+    size_t beg;                // Start of the current segment
     const uint8_t* seq;
     uint64_t* hash_buffer;     // Stores min(fw, rc) for each s-mer
     uint8_t* strand_buffer;    // Stores strand info: 0=forward, 1=RC
@@ -699,7 +731,7 @@ typedef struct CsyncmerIterator {
     uint64_t min_hash;
     size_t min_pos;
     size_t kmer_idx;
-    size_t num_kmers;
+    size_t end_kmer;           // End of the current segment's k-mers
     size_t window_size;
     size_t S;
     size_t buf_mask;
@@ -707,46 +739,18 @@ typedef struct CsyncmerIterator {
     uint64_t c_rot[4];         // RC rotation table: RC[base] << ((S-1)*7)
 } CsyncmerIterator;
 
-// Create canonical iterator for strand-independent syncmer detection
-// K = total syncmer length, S = smer size (window_size = K - S + 1)
-// Returns NULL on invalid input or allocation failure
-static inline CsyncmerIterator* csyncmer_iterator_create(
-    const char* sequence,
-    size_t length,
-    size_t K,
-    size_t S
-) {
-    if (!sequence || length < K || S < 2 || S >= K) {
-        return NULL;
-    }
-
-    // Ensure shared lookup tables are initialized
-    csyncmer_ensure_tables_initialized();
-
-    CsyncmerIterator* iter = (CsyncmerIterator*)malloc(sizeof(CsyncmerIterator));
-    if (!iter) return NULL;
-
-    iter->seq = (const uint8_t*)sequence;
-    iter->S = S;
-    iter->window_size = K - S + 1;
-    iter->num_kmers = length - K + 1;
-
-    // Initialize rotation tables
-    csyncmer_make_f_rot_64(S, iter->f_rot);
-    csyncmer_make_c_rot_64(S, iter->c_rot);
-
-    // Allocate power-of-2 circular buffer for canonical hashes
-    size_t buf_size = 1;
-    while (buf_size < iter->window_size) buf_size <<= 1;
-    iter->buf_mask = buf_size - 1;
-    iter->hash_buffer = (uint64_t*)malloc(buf_size * sizeof(uint64_t));
-    iter->strand_buffer = (uint8_t*)malloc(buf_size * sizeof(uint8_t));
-    if (!iter->hash_buffer || !iter->strand_buffer) {
-        free(iter->hash_buffer);
-        free(iter->strand_buffer);
-        free(iter);
-        return NULL;
-    }
+// Move to the next segment of at least K letters and hash its first window.
+// Returns 0 if there is none.
+static inline int csyncmer_iterator_next_segment_(CsyncmerIterator* iter) {
+    const size_t S = iter->S;
+    size_t cursor = iter->cursor, beg, end;  // iter itself stays in registers
+    do {
+        if (!csyncmer_next_acgt_segment((const char*)iter->seq, iter->length,
+                                        &cursor, &beg, &end)) return 0;
+    } while (end - beg < iter->K);
+    iter->cursor = cursor;
+    iter->beg = beg;
+    iter->end_kmer = end - iter->K + 1;
 
     // Use shared static tables
     const uint64_t* F_ASCII = CSYNCMER_F_ASCII_64;
@@ -760,8 +764,8 @@ static inline CsyncmerIterator* csyncmer_iterator_create(
     uint64_t fw_hash = 0;
     uint64_t rc_hash = 0;
     for (size_t j = 0; j < S; ++j) {
-        fw_hash = csyncmer_rotl7_64(fw_hash) ^ F_ASCII[iter->seq[j]];
-        rc_hash = csyncmer_rotl7_64(rc_hash) ^ RC_ASCII[iter->seq[S - 1 - j]];
+        fw_hash = csyncmer_rotl7_64(fw_hash) ^ F_ASCII[iter->seq[beg + j]];
+        rc_hash = csyncmer_rotl7_64(rc_hash) ^ RC_ASCII[iter->seq[beg + S - 1 - j]];
     }
 
     // Canonical hash = min(fw, rc), track strand
@@ -770,15 +774,15 @@ static inline CsyncmerIterator* csyncmer_iterator_create(
     uint64_t canon_hash = is_fw ? fw_hash : rc_hash;
     uint8_t strand = !is_fw;
 
-    iter->hash_buffer[0] = canon_hash;
-    iter->strand_buffer[0] = strand;
+    iter->hash_buffer[beg & iter->buf_mask] = canon_hash;
+    iter->strand_buffer[beg & iter->buf_mask] = strand;
     iter->fw_hash = fw_hash;
     iter->rc_hash = rc_hash;
 
     // Fill initial window with remaining s-mer hashes using rolling
     // Optimized: pre-computed rotr7(RC[base]) table eliminates one rotation
     // ILP: interleave fw/rc computations for parallel execution
-    for (size_t i = 1; i < iter->window_size; ++i) {
+    for (size_t i = beg + 1; i < beg + iter->window_size; ++i) {
         uint8_t old_first = iter->seq[i - 1];
         uint8_t new_last = iter->seq[i + S - 1];
 
@@ -812,9 +816,9 @@ static inline CsyncmerIterator* csyncmer_iterator_create(
 
     // Find minimum in first window
     uint64_t min_hash = UINT64_MAX;
-    size_t min_pos = 0;
-    for (size_t i = 0; i < iter->window_size; ++i) {
-        uint64_t h = iter->hash_buffer[i];
+    size_t min_pos = beg;
+    for (size_t i = beg; i < beg + iter->window_size; ++i) {
+        uint64_t h = iter->hash_buffer[i & iter->buf_mask];
         if (h < min_hash) {
             min_hash = h;
             min_pos = i;
@@ -822,8 +826,58 @@ static inline CsyncmerIterator* csyncmer_iterator_create(
     }
     iter->min_hash = min_hash;
     iter->min_pos = min_pos;
-    iter->kmer_idx = 0;
+    iter->kmer_idx = beg;
 
+    return 1;
+}
+
+// Create canonical iterator for strand-independent syncmer detection
+// K = total syncmer length, S = smer size (window_size = K - S + 1)
+// Returns NULL on invalid input or allocation failure
+static inline CsyncmerIterator* csyncmer_iterator_create(
+    const char* sequence,
+    size_t length,
+    size_t K,
+    size_t S
+) {
+    if (!sequence || length < K || S < 2 || S >= K) {
+        return NULL;
+    }
+
+    // Ensure shared lookup tables are initialized
+    csyncmer_ensure_tables_initialized();
+
+    CsyncmerIterator* iter = (CsyncmerIterator*)malloc(sizeof(CsyncmerIterator));
+    if (!iter) return NULL;
+
+    iter->seq = (const uint8_t*)sequence;
+    iter->length = length;
+    iter->K = K;
+    iter->S = S;
+    iter->window_size = K - S + 1;
+    iter->cursor = 0;
+    iter->beg = 0;
+    iter->end_kmer = 0;
+    iter->kmer_idx = 1;  // Exhausted, unless there is a segment
+
+    // Initialize rotation tables
+    csyncmer_make_f_rot_64(S, iter->f_rot);
+    csyncmer_make_c_rot_64(S, iter->c_rot);
+
+    // Allocate power-of-2 circular buffer for canonical hashes
+    size_t buf_size = 1;
+    while (buf_size < iter->window_size) buf_size <<= 1;
+    iter->buf_mask = buf_size - 1;
+    iter->hash_buffer = (uint64_t*)malloc(buf_size * sizeof(uint64_t));
+    iter->strand_buffer = (uint8_t*)malloc(buf_size * sizeof(uint8_t));
+    if (!iter->hash_buffer || !iter->strand_buffer) {
+        free(iter->hash_buffer);
+        free(iter->strand_buffer);
+        free(iter);
+        return NULL;
+    }
+
+    csyncmer_iterator_next_segment_(iter);
     return iter;
 }
 
@@ -837,10 +891,11 @@ static inline int csyncmer_iterator_next(
 ) {
     if (!iter) return 0;
 
+next_segment:;
     // Cache hot state in local variables for register allocation
     const uint8_t* seq = iter->seq;
     size_t kmer_idx = iter->kmer_idx;
-    const size_t num_kmers = iter->num_kmers;
+    const size_t end_kmer = iter->end_kmer;
     const size_t window_size = iter->window_size;
     const size_t S = iter->S;
     uint64_t fw_hash = iter->fw_hash;
@@ -859,19 +914,19 @@ static inline int csyncmer_iterator_next(
     const uint8_t* IDX_ASCII = CSYNCMER_IDX_ASCII;
 
     // Check first k-mer on first call
-    if (kmer_idx == 0) {
-        size_t min_offset = min_pos;
+    if (kmer_idx == iter->beg) {
+        size_t min_offset = min_pos - kmer_idx;
         if (min_offset == 0 || min_offset == window_size - 1) {
-            *pos = 0;
+            *pos = kmer_idx;
             *strand = strand_buffer[min_pos & buf_mask];
-            iter->kmer_idx = 1;
+            iter->kmer_idx = kmer_idx + 1;
             return 1;
         }
-        kmer_idx = 1;
+        kmer_idx++;
     }
 
     // Main loop - optimized with pre-computed rotr7 and ILP restructuring
-    while (kmer_idx < num_kmers) {
+    while (kmer_idx < end_kmer) {
         size_t i = kmer_idx + window_size - 1;  // s-mer position entering window
 
         // Rolling hash computation
@@ -939,12 +994,8 @@ static inline int csyncmer_iterator_next(
         }
     }
 
-    // Write back state on exhaustion
-    iter->fw_hash = fw_hash;
-    iter->rc_hash = rc_hash;
-    iter->min_hash = min_hash;
-    iter->min_pos = min_pos;
     iter->kmer_idx = kmer_idx;
+    if (csyncmer_iterator_next_segment_(iter)) goto next_segment;
     return 0;  // Exhausted
 }
 
@@ -1496,7 +1547,7 @@ static inline size_t csyncmer_simd_positions_unsafe(
 // ============================================================================
 // The *_unsafe routines above assume the input contains ONLY A/C/G/T (either
 // case). Any other byte -- notably 'N' -- gives wrong syncmers: around it in the
-// SIMD code, and in everything after it in the scalar code and the iterators.
+// SIMD code, and in everything after it in the scalar code.
 //
 // The functions below run them on each ACGT-only segment, and translate the
 // positions back into coordinates of the original sequence. Segments shorter than

@@ -117,11 +117,11 @@ public:
 
 // Module-level count functions wrapping SIMD
 static size_t count_syncmers(const std::string& sequence, size_t k, size_t s) {
-    return csyncmer_simd_count_singlestrand_unsafe(sequence.data(), sequence.size(), k, s);
+    return csyncmer_simd_count_singlestrand(sequence.data(), sequence.size(), k, s);
 }
 
 static size_t count_syncmers_canonical(const std::string& sequence, size_t k, size_t s) {
-    return csyncmer_simd_count_unsafe(sequence.data(), sequence.size(), k, s);
+    return csyncmer_simd_count(sequence.data(), sequence.size(), k, s);
 }
 
 PYBIND11_MODULE(_bindings, m) {

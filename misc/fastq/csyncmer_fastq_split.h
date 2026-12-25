@@ -86,18 +86,12 @@ static inline void csyncmer_twostack_only_multi(
 
     // Number of s-mers in a window apart from the last one
     const size_t span = K - S;
-    size_t max_num_kmers = 0, shortest = (size_t)-1;
-    for (int i = 0; i < 8; i++) {
-        size_t n = per_lane_kmers[i];
-        if (n > max_num_kmers) max_num_kmers = n;
-        if (n > 0 && n < shortest) shortest = n;
-    }
+    size_t max_num_kmers = 0;
+    for (int i = 0; i < 8; i++)
+        if (per_lane_kmers[i] > max_num_kmers) max_num_kmers = per_lane_kmers[i];
     if (max_num_kmers == 0) return;
 
-    // A lane without k-mers is only ignored from the end of the shortest other one
-    size_t limits[8], lane_counts[8] = {0};
-    for (int i = 0; i < 8; i++)
-        limits[i] = per_lane_kmers[i] > 0 ? per_lane_kmers[i] : shortest;
+    size_t lane_counts[8] = {0};
 
     alignas(32) uint8_t masks[1024];
     size_t n_masks = 0;
@@ -132,7 +126,7 @@ static inline void csyncmer_twostack_only_multi(
             }
             if (n_masks == sizeof(masks) || block + j == max_num_kmers) {
                 memset(masks + n_masks, 0, sizeof(masks) - n_masks);
-                csyncmer_split_flush(masks, n_masks, block + j - n_masks, limits,
+                csyncmer_split_flush(masks, n_masks, block + j - n_masks, per_lane_kmers,
                                      out_positions, max_per_read, lane_counts);
                 n_masks = 0;
             }

@@ -128,8 +128,8 @@ for K=21/S=11 on chr19). Neither is "wrong"; they define canonicality differentl
 All public API functions are thin inline wrappers calling the macro-generated internals.
 
 Public names: plain = canonical and split at non-ACGT, `_singlestrand` = forward only,
-`_unsafe` = no ACGT check. A non-ACGT byte in the scalar code corrupts every later hash (it
-enters as 0, leaves as A); the iterators have no safe version. `csyncmer_simd_*` is AVX2/16-bit, `csyncmer_exact_*` is scalar/32-bit. The v1.0.0
+`_unsafe` = no ACGT check. The iterators split too. In the scalar `_unsafe` code a
+non-ACGT byte corrupts every later hash (it enters as 0, leaves as A). `csyncmer_simd_*` is AVX2/16-bit, `csyncmer_exact_*` is scalar/32-bit. The v1.0.0
 names are wrappers at the end of the header; there the plain names mean single strand.
 
 ## CI / Docker

@@ -29,7 +29,7 @@ size_t n = csyncmer_simd_positions(seq, len, K, S, positions, strands, 10000);
 size_t n = csyncmer_exact_positions(seq, len, K, S, positions, strands, 10000);
 #endif
 
-// Streaming iterator: scalar, portable, exact 64-bit hashes (~285 MB/s)
+// Streaming iterator: scalar, portable, exact 64-bit hashes (~240 MB/s)
 CsyncmerIterator* iter = csyncmer_iterator_create(seq, len, K, S);
 size_t pos;
 int strand;
@@ -52,16 +52,16 @@ gcc -std=c11 -o example -march=native example.c
 | `csyncmer_simd_positions` | 1600 | AVX2 |
 | `csyncmer_simd_count` | 2800 | AVX2 |
 | `csyncmer_exact_*` | 300 | Scalar, exact |
-| `csyncmer_iterator_*` | 285 | Scalar, exact, no N's |
+| `csyncmer_iterator_*` | 240 | Scalar, exact |
 
 The `positions` functions and the iterator also give the strand of each syncmer. All are canonical (strand-independent). If all your sequences are on the same strand, add `_singlestrand` to the name: about 1.3x faster, and no strands in the output.
 
 Parameters must satisfy `2 <= s < k` and `length >= k`; `s == 1` is rejected because a 1-base s-mer
 degenerates the rolling-hash delay ring.
 
-**Alphabet caveat:** The `simd` and `exact` functions split the input at N's and other non-ACGT letters, so no syncmer spans one. Positions refer to the original sequence.
+**Alphabet caveat:** N's and other non-ACGT letters break the k-mers, so no syncmer spans one. Positions refer to the original sequence.
 
-If you are sure the sequence contains **only** `A/C/G/T/a/c/g/t`, the `_unsafe` versions skip that check. Anything else in the input gives wrong syncmers, and the same goes for the iterators.
+If you are sure the sequence contains **only** `A/C/G/T/a/c/g/t`, the `_unsafe` versions skip that check. Anything else in the input gives wrong syncmers.
 
 | Function | MB/s |
 |----------|-----:|

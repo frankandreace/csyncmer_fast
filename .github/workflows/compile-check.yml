@@ -20,9 +20,6 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         native: [true, false]
-        exclude:  # ARM: no AVX2, so same code as without -march=native
-          - os: macos-latest
-            native: true
 
     runs-on: ${{ matrix.os }}
 
